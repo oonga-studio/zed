@@ -992,22 +992,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 
-    /// Renders the given scene into an IOSurface-backed BGRA `CVPixelBuffer` and
-    /// returns it, keeping the pixels on the GPU (no CPU read-back). The buffer
-    /// can be reused directly as a `PaintSurface` to draw a live, uniformly
-    /// scaled-down thumbnail of the window's content. Unlike `render_to_image`,
-    /// this is a production capability. macOS-only (CoreVideo/Metal).
-    #[cfg(target_os = "macos")]
-    fn render_to_surface(&self, _scene: &Scene) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
-        anyhow::bail!("render_to_surface is not implemented for this platform")
-    }
-
     /// Renders an explicitly-provided `scene` into an IOSurface-backed BGRA
-    /// `CVPixelBuffer` sized to `size`, keeping the pixels on the GPU. Unlike
-    /// [`PlatformWindow::render_to_surface`] (which captures this window's own last frame
-    /// at the layer size), this renders a caller-supplied scene at a caller-supplied size
-    /// — the path behind [`crate::Window::render_view_to_surface`] for off-tree session
-    /// thumbnails. macOS-only (CoreVideo/Metal).
+    /// `CVPixelBuffer` sized to `size`, keeping the pixels on the GPU — the path behind
+    /// [`crate::Window::render_view_to_surface`] for off-tree session thumbnails.
+    /// macOS-only (CoreVideo/Metal).
     #[cfg(target_os = "macos")]
     fn render_scene_to_surface(
         &self,

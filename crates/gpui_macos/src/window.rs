@@ -2153,14 +2153,6 @@ impl PlatformWindow for MacWindow {
         this.renderer.render_to_image(scene)
     }
 
-    fn render_to_surface(
-        &self,
-        scene: &gpui::Scene,
-    ) -> anyhow::Result<core_video::pixel_buffer::CVPixelBuffer> {
-        let mut this = self.0.lock();
-        this.renderer.render_to_surface(scene)
-    }
-
     fn render_scene_to_surface(
         &self,
         scene: &gpui::Scene,

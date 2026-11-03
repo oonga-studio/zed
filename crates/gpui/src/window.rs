@@ -2471,19 +2471,6 @@ impl Window {
         self.rendered_frame.scene.quads.clone()
     }
 
-    /// Renders the current frame's scene into an IOSurface-backed BGRA
-    /// `CVPixelBuffer` and returns it without reading the pixels back to the CPU.
-    ///
-    /// The returned buffer can be drawn directly via [`Window::paint_surface`] —
-    /// scaled into a smaller rectangle — to show a live, uniformly scaled-down
-    /// thumbnail of this window's content (the "Exposé" tile preview). The frame
-    /// is not presented to screen. macOS-only (CoreVideo/Metal).
-    #[cfg(target_os = "macos")]
-    pub fn render_to_surface(&self) -> anyhow::Result<core_video::pixel_buffer::CVPixelBuffer> {
-        self.platform_window
-            .render_to_surface(&self.rendered_frame.scene)
-    }
-
     /// Render an arbitrary `view` as a root element at `size` (logical pixels) into an
     /// offscreen, IOSurface-backed BGRA `CVPixelBuffer`, **without** disturbing this
     /// window's live frame, focus, viewport, or input state.

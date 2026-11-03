@@ -770,23 +770,6 @@ impl MetalRenderer {
         Ok(pixel_buffer)
     }
 
-    /// Renders `scene` into a fresh BGRA surface sized to this renderer's layer —
-    /// the window-backed companion to `render_scene_to_surface`. Mirrors the
-    /// drawable-size derivation of `render_to_image` but keeps the result on the
-    /// GPU as a reusable `CVPixelBuffer` instead of reading pixels back.
-    pub fn render_to_surface(&mut self, scene: &Scene) -> Result<CVPixelBuffer> {
-        let layer = self
-            .layer
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("render_to_surface requires a layer-backed renderer"))?;
-        let viewport_size = layer.drawable_size();
-        let viewport_size: Size<DevicePixels> = size(
-            (viewport_size.width.ceil() as i32).into(),
-            (viewport_size.height.ceil() as i32).into(),
-        );
-        self.render_scene_to_surface(scene, viewport_size)
-    }
-
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
     ///
     /// This is the primary method for headless rendering. It creates an offscreen
