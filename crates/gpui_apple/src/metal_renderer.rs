@@ -144,7 +144,7 @@ pub struct MetalRenderer {
     /// live-thumbnail path), as opposed to the YUV biplanar `surfaces` pipeline.
     surfaces_pipeline_state_bgra: metal::RenderPipelineState,
     /// Composites the captured-and-blurred backdrop back within a rounded rect (frosted-glass
-    /// overlays). Samples `backdrop_blur_texture`; same premultiplied blend as path sprites.
+    /// overlays). Samples the scratch backdrop texture; same premultiplied blend as path sprites.
     backdrop_blur_pipeline_state: metal::RenderPipelineState,
     /// Captures the drawable into the scene texture vertically flipped, before a scene-sampling shader
     /// pass reads it as `iChannel0` (the shader lib's Shadertoy y-flip expects a bottom-left origin, and
@@ -164,12 +164,8 @@ pub struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
-    path_intermediate_texture: Option<metal::Texture>,
-    path_intermediate_msaa_texture: Option<metal::Texture>,
-    /// Off-screen, viewport-sized copy of the drawable captured just before compositing a
-    /// backdrop-blur primitive, so the composite pass can sample the backdrop (the drawable itself
-    /// is the render target and cannot be sampled in the same pass). Reused/resized per frame.
-    backdrop_blur_texture: Option<metal::Texture>,
+    window_scratch: ScratchTextures,
+    capture_scratch: ScratchTextures,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -183,6 +179,83 @@ pub struct PathRasterizationVertex {
     pub st_position: Point<f32>,
     pub color: Background,
     pub bounds: Bounds<ScaledPixels>,
+}
+
+/// Which scratch textures a frame draws through. A capture keeps its own, so capturing a view at
+/// another size never leaves the window drawing through textures of the capture's size.
+#[derive(Clone, Copy)]
+enum ScratchSet {
+    Window,
+    Capture,
+}
+
+/// The off-screen textures a frame draws through: the path target (with its MSAA companion) and
+/// the copy of the frame a backdrop blur or a scene-sampling shader pass reads. Each is made the
+/// first time a frame needs it and kept while the size holds.
+#[derive(Default)]
+struct ScratchTextures {
+    size: Size<DevicePixels>,
+    path_intermediate: Option<metal::Texture>,
+    path_msaa: Option<metal::Texture>,
+    backdrop: Option<metal::Texture>,
+}
+
+impl ScratchTextures {
+    fn prepare(
+        &mut self,
+        device: &metal::DeviceRef,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        path_sample_count: u32,
+        is_apple_gpu: bool,
+    ) {
+        if self.size != size {
+            *self = Self {
+                size,
+                ..Self::default()
+            };
+        }
+        // Size can be 0 before the first layout pass, and a zero-sized texture aborts.
+        // https://github.com/zed-industries/zed/issues/36229
+        if size.width.0 <= 0 || size.height.0 <= 0 {
+            return;
+        }
+
+        let descriptor = || {
+            let descriptor = metal::TextureDescriptor::new();
+            descriptor.set_width(size.width.0 as u64);
+            descriptor.set_height(size.height.0 as u64);
+            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            descriptor.set_usage(
+                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
+            );
+            descriptor
+        };
+
+        if !scene.paths.is_empty() && self.path_intermediate.is_none() {
+            self.path_intermediate = Some(device.new_texture(&descriptor()));
+            if path_sample_count > 1 {
+                let msaa_descriptor = descriptor();
+                msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
+                // An MSAA path pass resolves within one pass, so Apple GPUs keep it in tile memory.
+                // https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus
+                msaa_descriptor.set_storage_mode(if is_apple_gpu {
+                    metal::MTLStorageMode::Memoryless
+                } else {
+                    metal::MTLStorageMode::Private
+                });
+                msaa_descriptor.set_sample_count(path_sample_count as _);
+                self.path_msaa = Some(device.new_texture(&msaa_descriptor));
+            }
+        }
+
+        let samples_frame = !scene.backdrop_blurs.is_empty()
+            || scene.shader_passes.iter().any(|pass| pass.samples_scene);
+        if samples_frame && self.backdrop.is_none() {
+            self.backdrop = Some(device.new_texture(&descriptor()));
+        }
+    }
 }
 
 impl MetalRenderer {
@@ -434,9 +507,8 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
-            path_intermediate_texture: None,
-            path_intermediate_msaa_texture: None,
-            backdrop_blur_texture: None,
+            window_scratch: ScratchTextures::default(),
+            capture_scratch: ScratchTextures::default(),
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -478,49 +550,6 @@ impl MetalRenderer {
                 ];
             }
         }
-        self.update_path_intermediate_textures(size);
-    }
-
-    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-        // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
-        // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
-        // https://github.com/zed-industries/zed/issues/36229
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            self.path_intermediate_texture = None;
-            self.path_intermediate_msaa_texture = None;
-            self.backdrop_blur_texture = None;
-            return;
-        }
-
-        let texture_descriptor = metal::TextureDescriptor::new();
-        texture_descriptor.set_width(size.width.0 as u64);
-        texture_descriptor.set_height(size.height.0 as u64);
-        texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
-        texture_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        texture_descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        self.path_intermediate_texture = Some(self.device.new_texture(&texture_descriptor));
-        // Same descriptor (RenderTarget | ShaderRead, BGRA8Unorm): the off-screen target the
-        // drawable is captured into before compositing a backdrop blur.
-        self.backdrop_blur_texture = Some(self.device.new_texture(&texture_descriptor));
-
-        if self.path_sample_count > 1 {
-            // https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus
-            // Rendering MSAA textures are done in a single pass, so we can use memory-less storage on Apple Silicon
-            let storage_mode = if self.is_apple_gpu {
-                metal::MTLStorageMode::Memoryless
-            } else {
-                metal::MTLStorageMode::Private
-            };
-
-            let msaa_descriptor = texture_descriptor;
-            msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-            msaa_descriptor.set_storage_mode(storage_mode);
-            msaa_descriptor.set_sample_count(self.path_sample_count as _);
-            self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
-        } else {
-            self.path_intermediate_msaa_texture = None;
-        }
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -559,13 +588,14 @@ impl MetalRenderer {
             return;
         };
 
-        let command_buffer = match self.render_frame(scene, drawable.texture(), viewport_size) {
-            Ok(command_buffer) => command_buffer,
-            Err(error) => {
-                log::error!("failed to render: {error:#}");
-                return;
-            }
-        };
+        let command_buffer =
+            match self.render_frame(scene, drawable.texture(), viewport_size, ScratchSet::Window) {
+                Ok(command_buffer) => command_buffer,
+                Err(error) => {
+                    log::error!("failed to render: {error:#}");
+                    return;
+                }
+            };
 
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -582,7 +612,24 @@ impl MetalRenderer {
         scene: &Scene,
         texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
+        set: ScratchSet,
     ) -> Result<metal::CommandBuffer> {
+        let scratch = match set {
+            ScratchSet::Window => &mut self.window_scratch,
+            ScratchSet::Capture => &mut self.capture_scratch,
+        };
+        scratch.prepare(
+            &self.device,
+            scene,
+            viewport_size,
+            self.path_sample_count,
+            self.is_apple_gpu,
+        );
+        let scratch = match set {
+            ScratchSet::Window => &self.window_scratch,
+            ScratchSet::Capture => &self.capture_scratch,
+        };
+
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -603,6 +650,7 @@ impl MetalRenderer {
         })?;
         let command_buffer = self.draw_primitives_to_texture(
             scene,
+            scratch,
             &instance_bindings,
             &mut writer,
             texture,
@@ -643,7 +691,8 @@ impl MetalRenderer {
             .next_drawable()
             .ok_or_else(|| anyhow::anyhow!("Failed to get drawable for render_to_image"))?;
 
-        let command_buffer = self.render_frame(scene, drawable.texture(), viewport_size)?;
+        let command_buffer =
+            self.render_frame(scene, drawable.texture(), viewport_size, ScratchSet::Window)?;
 
         // Commit and wait for completion without presenting
         command_buffer.commit();
@@ -673,9 +722,6 @@ impl MetalRenderer {
         }
         let width = size.width.0 as usize;
         let height = size.height.0 as usize;
-
-        // Path primitives render through intermediate textures sized to the target.
-        self.update_path_intermediate_textures(size);
 
         // 1. Allocate an IOSurface-backed, Metal-compatible BGRA pixel buffer.
         let pixel_buffer =
@@ -711,7 +757,7 @@ impl MetalRenderer {
         // 3. Encode the frame into the surface's texture — the same path a window
         //    frame takes: `render_frame` writes the instance data and hands the
         //    instance buffer back to the pool once the GPU is done with it.
-        let command_buffer = self.render_frame(scene, target_texture, size)?;
+        let command_buffer = self.render_frame(scene, target_texture, size, ScratchSet::Capture)?;
 
         // Wait so the surface is fully rendered before a consumer samples it.
         // The pixels live in the IOSurface — no read-back.
@@ -755,9 +801,6 @@ impl MetalRenderer {
             anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
         }
 
-        // Update path intermediate textures for this size
-        self.update_path_intermediate_textures(size);
-
         // Create an offscreen texture as render target
         let texture_descriptor = metal::TextureDescriptor::new();
         texture_descriptor.set_width(size.width.0 as u64);
@@ -768,7 +811,7 @@ impl MetalRenderer {
         texture_descriptor.set_storage_mode(metal::MTLStorageMode::Managed);
         let target_texture = self.device.new_texture(&texture_descriptor);
 
-        let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        let command_buffer = self.render_frame(scene, &target_texture, size, ScratchSet::Window)?;
 
         // On discrete GPUs (non-unified memory), Managed textures require an
         // explicit blit synchronize before the CPU can read back the rendered
@@ -799,8 +842,6 @@ impl MetalRenderer {
             anyhow::bail!("Invalid size for render_scene: {:?}", size);
         }
 
-        self.update_path_intermediate_textures(size);
-
         let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
             texture.width() != size.width.0 as u64 || texture.height() != size.height.0 as u64
         });
@@ -820,7 +861,7 @@ impl MetalRenderer {
             .clone()
             .expect("just ensured the render target exists");
 
-        let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        let command_buffer = self.render_frame(scene, &target_texture, size, ScratchSet::Window)?;
 
         // Commit without waiting, mirroring presentation to a real window where
         // the CPU doesn't block on the GPU.
@@ -829,8 +870,9 @@ impl MetalRenderer {
     }
 
     fn draw_primitives_to_texture(
-        &mut self,
+        &self,
         scene: &Scene,
+        scratch: &ScratchTextures,
         instance_bindings: &InstanceBindings,
         writer: &mut InstanceBufferWriter,
         texture: &metal::TextureRef,
@@ -858,7 +900,7 @@ impl MetalRenderer {
                     // target, so it cannot also be a shader input.
                     command_encoder.end_encoding();
 
-                    let captured = if let Some(ref backdrop_texture) = self.backdrop_blur_texture {
+                    let captured = if let Some(ref backdrop_texture) = scratch.backdrop {
                         let blit = command_buffer.new_blit_command_encoder();
                         blit.copy_from_texture(
                             texture,
@@ -890,6 +932,7 @@ impl MetalRenderer {
 
                     if captured {
                         self.draw_backdrop_blurs(
+                            scratch,
                             range,
                             instance_bindings,
                             viewport_size,
@@ -905,6 +948,7 @@ impl MetalRenderer {
                     command_encoder.end_encoding();
 
                     let did_draw = self.draw_paths_to_intermediate(
+                        scratch,
                         paths,
                         writer,
                         viewport_size,
@@ -920,6 +964,7 @@ impl MetalRenderer {
 
                     if did_draw {
                         if let Err(error) = self.draw_paths_from_intermediate(
+                            scratch,
                             paths,
                             writer,
                             viewport_size,
@@ -966,7 +1011,7 @@ impl MetalRenderer {
                         // to Shadertoy's bottom-left origin, so a straight top-left copy would sample the
                         // scene upside down. A Metal blit can't invert, so render a full-screen flip.
                         command_encoder.end_encoding();
-                        if let Some(ref scene_texture) = self.backdrop_blur_texture {
+                        if let Some(ref scene_texture) = scratch.backdrop {
                             // A `Load` pass (no clear colour): the flip draw covers every pixel of the
                             // capture target, so whatever it loads is overwritten.
                             let flip_encoder = new_command_encoder_for_texture(
@@ -988,7 +1033,7 @@ impl MetalRenderer {
                             None,
                         );
                     }
-                    self.draw_shader_passes(passes, viewport_size, command_encoder);
+                    self.draw_shader_passes(scratch, passes, viewport_size, command_encoder);
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
@@ -1001,6 +1046,7 @@ impl MetalRenderer {
 
     fn draw_paths_to_intermediate(
         &self,
+        scratch: &ScratchTextures,
         paths: &[Path<ScaledPixels>],
         writer: &mut InstanceBufferWriter,
         viewport_size: Size<DevicePixels>,
@@ -1009,8 +1055,8 @@ impl MetalRenderer {
         if paths.is_empty() {
             return Ok(false);
         }
-        let intermediate_texture = self
-            .path_intermediate_texture
+        let intermediate_texture = scratch
+            .path_intermediate
             .as_ref()
             .context("missing path intermediate texture")?;
 
@@ -1033,7 +1079,7 @@ impl MetalRenderer {
         color_attachment.set_load_action(metal::MTLLoadAction::Clear);
         color_attachment.set_clear_color(metal::MTLClearColor::new(0., 0., 0., 0.));
 
-        if let Some(msaa_texture) = &self.path_intermediate_msaa_texture {
+        if let Some(msaa_texture) = &scratch.path_msaa {
             color_attachment.set_texture(Some(msaa_texture));
             color_attachment.set_resolve_texture(Some(intermediate_texture));
             color_attachment.set_store_action(metal::MTLStoreAction::MultisampleResolve);
@@ -1112,11 +1158,12 @@ impl MetalRenderer {
     }
 
     /// Composite the captured (and, in later passes, blurred) backdrop back within each blur's
-    /// rounded rect. Samples `backdrop_blur_texture` at screen-uv (passed through from the vertex
+    /// rounded rect. Samples the scratch backdrop texture at screen-uv (passed through from the vertex
     /// stage) and masks to the rounded bounds via the shared `quad_sdf`. Run inside a `Load` pass
     /// on the drawable, after the backdrop has been captured.
     fn draw_backdrop_blurs(
         &self,
+        scratch: &ScratchTextures,
         blurs: Range<usize>,
         instance_bindings: &InstanceBindings,
         viewport_size: Size<DevicePixels>,
@@ -1125,7 +1172,7 @@ impl MetalRenderer {
         if blurs.is_empty() {
             return;
         }
-        let Some(ref backdrop_texture) = self.backdrop_blur_texture else {
+        let Some(ref backdrop_texture) = scratch.backdrop else {
             return;
         };
 
@@ -1237,6 +1284,7 @@ impl MetalRenderer {
     /// shaders have distinct pipelines, so passes are drawn individually, not instanced.
     fn draw_shader_passes(
         &self,
+        scratch: &ScratchTextures,
         passes: &[ShaderPass],
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
@@ -1269,7 +1317,7 @@ impl MetalRenderer {
                 pass.uniforms.as_ptr() as *const _,
             );
             if pass.samples_scene {
-                if let Some(ref scene_texture) = self.backdrop_blur_texture {
+                if let Some(ref scene_texture) = scratch.backdrop {
                     command_encoder.set_fragment_texture(0, Some(scene_texture));
                     command_encoder.set_fragment_sampler_state(0, Some(&self.shader_pass_sampler));
                 }
@@ -1322,6 +1370,7 @@ impl MetalRenderer {
 
     fn draw_paths_from_intermediate(
         &self,
+        scratch: &ScratchTextures,
         paths: &[Path<ScaledPixels>],
         writer: &mut InstanceBufferWriter,
         viewport_size: Size<DevicePixels>,
@@ -1330,8 +1379,8 @@ impl MetalRenderer {
         let Some(first_path) = paths.first() else {
             return Ok(());
         };
-        let intermediate_texture = self
-            .path_intermediate_texture
+        let intermediate_texture = scratch
+            .path_intermediate
             .as_ref()
             .context("missing path intermediate texture")?;
 
@@ -1542,7 +1591,7 @@ impl MetalRenderer {
     }
 
     fn draw_surfaces(
-        &mut self,
+        &self,
         surfaces: &[PaintSurface],
         first_surface: usize,
         instance_bindings: &InstanceBindings,
@@ -2172,9 +2221,29 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 }
 
 #[cfg(test)]
+impl MetalRenderer {
+    /// The path texture a window frame draws through.
+    fn window_path_texture(&self) -> Option<&metal::TextureRef> {
+        self.window_scratch.path_intermediate.as_deref()
+    }
+
+    /// The path texture a capture draws through.
+    fn capture_path_texture(&self) -> Option<&metal::TextureRef> {
+        self.capture_scratch.path_intermediate.as_deref()
+    }
+
+    /// The frame copy a window frame's backdrop blur samples.
+    fn window_backdrop_texture(&self) -> Option<&metal::TextureRef> {
+        self.window_scratch.backdrop.as_deref()
+    }
+}
+
+#[cfg(test)]
 mod surface_roundtrip_tests {
     use super::*;
-    use gpui::{BorderStyle, Corners, Edges, Hsla, Quad, bounds, solid_background};
+    use gpui::{
+        BackdropBlur, BorderStyle, Corners, Edges, Hsla, Quad, bounds, px, solid_background,
+    };
 
     fn px_bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
         bounds(
@@ -2374,6 +2443,130 @@ fragment Out main_(float4 gl_FragCoord [[position]],
 
     fn quad(scene: &mut Scene, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
         scene.insert_primitive(solid_quad(px_bounds(x, y, w, h), color));
+    }
+
+    fn red() -> Hsla {
+        Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        }
+    }
+
+    fn headless_renderer() -> MetalRenderer {
+        MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+    }
+
+    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+        size(DevicePixels::from(width), DevicePixels::from(height))
+    }
+
+    /// A scene holding one red right triangle with its square corner at the origin.
+    fn triangle_scene(extent: f32) -> Scene {
+        let mut path = Path::new(point(px(0.0), px(0.0)));
+        path.line_to(point(px(extent), px(0.0)));
+        path.line_to(point(px(0.0), px(extent)));
+        path.content_mask = ContentMask {
+            bounds: bounds(point(px(0.0), px(0.0)), size(px(extent), px(extent))),
+        };
+        path.color = solid_background(red());
+        let mut scene = Scene::default();
+        scene.insert_primitive(path.scale(1.0));
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn should_draw_a_path_through_its_scratch_texture() {
+        let mut renderer = headless_renderer();
+
+        let rendered = renderer
+            .render_scene_to_image(&triangle_scene(200.0), device_size(256, 256))
+            .expect("render a path");
+
+        let inside = rendered.get_pixel(20, 20);
+        let outside = rendered.get_pixel(180, 180);
+        assert!(
+            inside.0[0] > 180 && inside.0[1] < 80 && outside.0[0] < 40,
+            "the triangle should be red and the rest black, got {inside:?} and {outside:?}"
+        );
+    }
+
+    #[test]
+    fn should_keep_the_window_scratch_at_the_window_size_after_a_capture() {
+        let mut renderer = headless_renderer();
+        renderer
+            .render_scene_to_image(&triangle_scene(200.0), device_size(256, 256))
+            .expect("render a window frame");
+
+        renderer
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .expect("capture a smaller scene");
+
+        let texture = renderer
+            .window_path_texture()
+            .expect("a window frame with paths has a path texture");
+        assert_eq!((texture.width(), texture.height()), (256, 256));
+    }
+
+    #[test]
+    fn should_reuse_the_capture_scratch_while_the_capture_size_holds() {
+        let mut renderer = headless_renderer();
+        renderer
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .expect("capture once");
+        let first = renderer
+            .capture_path_texture()
+            .map(|texture| texture.as_ptr());
+
+        renderer
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .expect("capture again");
+
+        let second = renderer
+            .capture_path_texture()
+            .map(|texture| texture.as_ptr());
+        assert!(
+            first.is_some() && first == second,
+            "{first:?} then {second:?}"
+        );
+    }
+
+    #[test]
+    fn should_make_no_path_texture_for_a_capture_without_paths() {
+        let mut renderer = headless_renderer();
+        let mut scene = Scene::default();
+        quad(&mut scene, 0.0, 0.0, 64.0, 64.0, red());
+        scene.finish();
+
+        renderer
+            .render_scene_to_surface(&scene, device_size(64, 64))
+            .expect("capture a scene of quads");
+
+        assert!(renderer.capture_path_texture().is_none());
+    }
+
+    #[test]
+    fn should_make_a_backdrop_copy_for_a_frame_with_a_backdrop_blur() {
+        let mut renderer = headless_renderer();
+        let mut scene = Scene::default();
+        quad(&mut scene, 0.0, 0.0, 64.0, 64.0, red());
+        let overlay = px_bounds(8.0, 8.0, 48.0, 48.0);
+        scene.insert_primitive(BackdropBlur {
+            order: 0,
+            blur_radius: ScaledPixels(8.0),
+            bounds: overlay,
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: overlay },
+        });
+        scene.finish();
+
+        renderer
+            .render_scene_to_image(&scene, device_size(64, 64))
+            .expect("render a frame with a backdrop blur");
+
+        assert!(renderer.window_backdrop_texture().is_some());
     }
 
     /// Builds a mock coding-session view out of plain quads (no text system): a
