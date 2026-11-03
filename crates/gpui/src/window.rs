@@ -2490,10 +2490,15 @@ impl Window {
     ///
     /// This is the production "Exposé thumbnail" path. A session panel that is *not* in
     /// the window's view tree — because its grid tile shows a miniature, not the live
-    /// panel — is laid out and painted here at its full maximized `size`, captured to a
-    /// GPU surface, then later sampled (uniformly scaled down) into a small tile rect via
-    /// [`Window::paint_surface`]. Every pixel scales by one factor, so fonts and UI appear
-    /// tiny rather than re-flowed at tile size.
+    /// panel — is laid out here at its full maximized `size` and painted at `scale_factor`
+    /// device pixels per layout pixel, captured to a GPU surface, then sampled into a small
+    /// tile rect via [`Window::paint_surface`]. Every pixel scales by one factor, so fonts
+    /// and UI appear tiny rather than re-flowed at tile size, and a `scale_factor` that
+    /// makes the buffer the tile's own size spares rendering pixels the tile throws away.
+    ///
+    /// Glyphs, images and SVGs are rasterized per scale factor and kept in the window's
+    /// atlas, so every distinct `scale_factor` adds the view's glyphs again: pick it from
+    /// a few fixed steps rather than from a size that changes continually.
     ///
     /// Must be called outside this window's own `draw` (it borrows the shared element
     /// arena, which a `draw` in progress is using). macOS-only (CoreVideo/Metal).
@@ -2502,22 +2507,30 @@ impl Window {
         &mut self,
         view: &Entity<V>,
         size: Size<Pixels>,
+        scale_factor: f32,
         cx: &mut App,
     ) -> anyhow::Result<core_video::pixel_buffer::CVPixelBuffer> {
-        let scene = self.capture_view_scene(view.clone().into(), size, cx);
-        let device_size = size.to_device_pixels(self.scale_factor());
+        let scene = self.capture_view_scene(view.clone().into(), size, scale_factor, cx);
+        let device_size = size.to_device_pixels(scale_factor);
         self.platform_window
             .render_scene_to_surface(&scene, device_size)
     }
 
-    /// Lay out and paint `view` as a root at `size`, returning the resulting [`Scene`]
-    /// while leaving the window's live `rendered_frame`, `next_frame`, `viewport_size`,
-    /// and focus exactly as they were. A throwaway frame is swapped in for the duration
-    /// of the capture, so this is side-effect-free with respect to the on-screen frame.
+    /// Lay out and paint `view` as a root at `size`, at `scale_factor` device pixels per
+    /// layout pixel, returning the resulting [`Scene`] while leaving the window's live
+    /// `rendered_frame`, `next_frame`, `viewport_size`, scale factor and focus exactly as they
+    /// were. A throwaway frame is swapped in for the duration of the capture, so this is
+    /// side-effect-free with respect to the on-screen frame.
     /// Factored out from [`Window::render_view_to_surface`] so the capture (pure
     /// layout/paint, no GPU) is testable without Metal.
     #[cfg(target_os = "macos")]
-    fn capture_view_scene(&mut self, view: AnyView, size: Size<Pixels>, cx: &mut App) -> Scene {
+    fn capture_view_scene(
+        &mut self,
+        view: AnyView,
+        size: Size<Pixels>,
+        scale_factor: f32,
+        cx: &mut App,
+    ) -> Scene {
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
         let view_id = view.entity_id();
 
@@ -2527,6 +2540,8 @@ impl Window {
         let scratch = Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone()));
         let saved_next = mem::replace(&mut self.next_frame, scratch);
         let saved_viewport = mem::replace(&mut self.viewport_size, size);
+        // `scale_factor()` is the display's scale times the zoom; the capture's scale replaces both.
+        let saved_scale_factor = mem::replace(&mut self.scale_factor, scale_factor / self.zoom);
 
         // Swap the view's own line layout frames in, so the capture reuses the lines it shaped
         // last time and the window's frames, which a live frame reuses by index, stay as they were.
@@ -2570,6 +2585,7 @@ impl Window {
         // the clear this capture owes; a capture nested inside a draw defers it to that draw.
         self.next_frame = saved_next;
         self.viewport_size = saved_viewport;
+        self.scale_factor = saved_scale_factor;
         self.refreshing = saved_refreshing;
         drop(root);
         arena_scope.exit(&cx.element_arena).clear(cx);
@@ -8001,7 +8017,7 @@ mod view_capture_tests {
             );
 
             let scale = window.scale_factor();
-            let scene = window.capture_view_scene(view.clone().into(), capture_size, app);
+            let scene = window.capture_view_scene(view.clone().into(), capture_size, scale, app);
 
             // The capture produced real geometry.
             assert!(scene.len() > 0, "capture produced a non-empty scene");
@@ -8142,7 +8158,7 @@ mod view_capture_tests {
         let other = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
         cx.update(|window, app| window.draw(app).clear(app));
         cx.update(|window, app| {
-            window.capture_view_scene(other.into(), size(px(200.0), px(200.0)), app);
+            window.capture_view_scene(other.into(), size(px(200.0), px(200.0)), 2.0, app);
         });
 
         cx.update(|window, app| {
@@ -8161,8 +8177,8 @@ mod view_capture_tests {
         cx.update(|window, app| window.draw(app).clear(app));
 
         cx.update(|window, app| {
-            let size = window.viewport_size();
-            window.capture_view_scene(host.into(), size, app);
+            let (size, scale) = (window.viewport_size(), window.scale_factor());
+            window.capture_view_scene(host.into(), size, scale, app);
         });
     }
 
@@ -8174,7 +8190,7 @@ mod view_capture_tests {
         let lines = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
 
         cx.update(|window, app| {
-            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), app);
+            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), 2.0, app);
         });
 
         let kept = cx.update(|window, _app| {
@@ -8192,7 +8208,7 @@ mod view_capture_tests {
         });
         let lines = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
         cx.update(|window, app| {
-            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), app);
+            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), 2.0, app);
         });
 
         cx.update(|window, _app| window.release_view_capture(lines.entity_id()));
@@ -8203,6 +8219,57 @@ mod view_capture_tests {
                 .contains_key(&lines.entity_id())
         });
         assert!(!kept);
+    }
+
+    /// The widest and tallest quad in `scene`, in device pixels.
+    fn largest_quad(scene: &Scene) -> (f32, f32) {
+        scene.quads.iter().fold((0.0, 0.0), |(w, h), q| {
+            (w.max(q.bounds.size.width.0), h.max(q.bounds.size.height.0))
+        })
+    }
+
+    #[gpui::test]
+    fn should_paint_a_capture_at_the_scale_it_is_given(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, _cx| SolidPanel {
+            color: hsla(0.0, 1.0, 0.5, 1.0),
+        });
+
+        let scene = cx.update(|window, app| {
+            window.capture_view_scene(view.clone().into(), size(px(800.0), px(600.0)), 0.5, app)
+        });
+
+        assert_eq!(largest_quad(&scene), (400.0, 300.0));
+    }
+
+    #[gpui::test]
+    fn should_paint_a_capture_at_its_scale_whatever_the_window_zoom(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_window, _cx| SolidPanel {
+            color: hsla(0.0, 1.0, 0.5, 1.0),
+        });
+        cx.update(|window, app| window.set_zoom(1.5, app));
+
+        let scene = cx.update(|window, app| {
+            window.capture_view_scene(view.clone().into(), size(px(800.0), px(600.0)), 0.5, app)
+        });
+
+        assert_eq!(largest_quad(&scene), (400.0, 300.0));
+    }
+
+    #[gpui::test]
+    fn should_keep_the_window_scale_factor_after_a_capture_at_another_scale(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_window, _cx| SolidPanel {
+            color: hsla(0.0, 1.0, 0.5, 1.0),
+        });
+        let before = cx.update(|window, _app| window.scale_factor());
+
+        let after = cx.update(|window, app| {
+            window.capture_view_scene(view.clone().into(), size(px(800.0), px(600.0)), 0.5, app);
+            window.scale_factor()
+        });
+
+        assert_eq!(after, before);
     }
 
     /// The renderer takes each next batch from whichever primitive list's head has the lowest
@@ -8216,7 +8283,8 @@ mod view_capture_tests {
 
         cx.update(|window, app| {
             let capture_size = size(px(200.0), px(200.0));
-            let scene = window.capture_view_scene(view.clone().into(), capture_size, app);
+            let scale = window.scale_factor();
+            let scene = window.capture_view_scene(view.clone().into(), capture_size, scale, app);
 
             let drawn: Vec<u32> = scene
                 .batches()
