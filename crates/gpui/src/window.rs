@@ -2487,6 +2487,11 @@ impl Window {
     /// atlas, so every distinct `scale_factor` adds the view's glyphs again: pick it from
     /// a few fixed steps rather than from a size that changes continually.
     ///
+    /// Each view keeps one buffer, rendered into again while the device size holds, so a
+    /// caller that keeps the returned buffer sees each later capture in it; frames that
+    /// paint it see the captures in order. Call [`Window::release_view_capture`] once the
+    /// view is captured no more.
+    ///
     /// Must be called outside this window's own `draw` (it borrows the shared element
     /// arena, which a `draw` in progress is using). macOS-only (CoreVideo/Metal).
     #[cfg(target_os = "macos")]
@@ -2500,7 +2505,7 @@ impl Window {
         let scene = self.capture_view_scene(view.clone().into(), size, scale_factor, cx);
         let device_size = size.to_device_pixels(scale_factor);
         self.platform_window
-            .render_scene_to_surface(&scene, device_size)
+            .render_scene_to_surface(&scene, device_size, view.entity_id().as_u64())
     }
 
     /// Lay out and paint `view` as a root at `size`, at `scale_factor` device pixels per
@@ -2584,6 +2589,7 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn release_view_capture(&mut self, view: EntityId) {
         self.captured_line_layouts.remove(&view);
+        self.platform_window.release_surface_capture(view.as_u64());
     }
 
     /// Set the content size of the window, in layout pixels.

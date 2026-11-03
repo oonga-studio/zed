@@ -992,18 +992,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 
-    /// Renders an explicitly-provided `scene` into an IOSurface-backed BGRA
+    /// Renders an explicitly-provided `scene` into capture `capture`'s IOSurface-backed BGRA
     /// `CVPixelBuffer` sized to `size`, keeping the pixels on the GPU — the path behind
-    /// [`crate::Window::render_view_to_surface`] for off-tree session thumbnails.
+    /// [`crate::Window::render_view_to_surface`] for off-tree session thumbnails. Each capture
+    /// id keeps one buffer, rendered into again while `size` holds.
     /// macOS-only (CoreVideo/Metal).
     #[cfg(target_os = "macos")]
     fn render_scene_to_surface(
         &self,
         _scene: &Scene,
         _size: Size<DevicePixels>,
+        _capture: u64,
     ) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
         anyhow::bail!("render_scene_to_surface is not implemented for this platform")
     }
+
+    /// Lets capture `capture`'s buffer go once the frames that paint it are done.
+    #[cfg(target_os = "macos")]
+    fn release_surface_capture(&self, _capture: u64) {}
 }
 
 /// A renderer for headless windows that can produce real rendered output.

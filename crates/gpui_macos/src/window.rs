@@ -2157,9 +2157,14 @@ impl PlatformWindow for MacWindow {
         &self,
         scene: &gpui::Scene,
         size: gpui::Size<gpui::DevicePixels>,
+        capture: u64,
     ) -> anyhow::Result<core_video::pixel_buffer::CVPixelBuffer> {
         let mut this = self.0.lock();
-        this.renderer.render_scene_to_surface(scene, size)
+        this.renderer.render_scene_to_surface(scene, size, capture)
+    }
+
+    fn release_surface_capture(&self, capture: u64) {
+        self.0.lock().renderer.release_surface_capture(capture);
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {

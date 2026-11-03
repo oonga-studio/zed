@@ -21,7 +21,7 @@ use core_foundation::{
     string::CFString,
 };
 use core_video::{
-    metal_texture::{CVMetalTextureGetTexture, kCVMetalTextureUsage},
+    metal_texture::{CVMetalTexture, CVMetalTextureGetTexture, kCVMetalTextureUsage},
     metal_texture_cache::CVMetalTextureCache,
     pixel_buffer::{
         CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
@@ -166,11 +166,67 @@ pub struct MetalRenderer {
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
     window_scratch: ScratchTextures,
     capture_scratch: ScratchTextures,
+    /// Each view capture's buffer, by the id its caller gives.
+    surface_captures: HashMap<u64, SurfaceCapture>,
+    /// Captures replaced or released since the last frame, kept until a later frame's GPU work
+    /// completes, since frames already committed may still sample them.
+    retired_captures: Vec<SurfaceCapture>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<metal::Texture>,
+}
+
+/// A view capture's own pixel buffer, which each capture of the same id renders into again
+/// while its size holds.
+struct SurfaceCapture {
+    buffer: CVPixelBuffer,
+    /// The buffer as one Metal texture. Captures write through it and frames sample through it, so
+    /// Metal orders a frame's read after the capture's write, and the next capture's write after that
+    /// read, with no CPU wait.
+    texture: CVMetalTexture,
+}
+
+impl SurfaceCapture {
+    fn new(cache: &CVMetalTextureCache, size: Size<DevicePixels>) -> Result<Self> {
+        let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+        let buffer = create_metal_surface_pixel_buffer(kCVPixelFormatType_32BGRA, width, height)?;
+        // `kCVMetalTextureUsage` grants RenderTarget usage; without it the cache returns a
+        // sample-only texture that cannot be attached as a color attachment.
+        let texture = cache
+            .create_texture_from_image(
+                buffer.as_concrete_TypeRef(),
+                Some(&bgra_render_target_attributes()),
+                MTLPixelFormat::BGRA8Unorm,
+                width,
+                height,
+                0,
+            )
+            .map_err(|cv_return| {
+                anyhow::anyhow!("CVMetalTextureCache create failed: CVReturn({cv_return})")
+            })?;
+        anyhow::ensure!(
+            !unsafe { CVMetalTextureGetTexture(texture.as_concrete_TypeRef()) }.is_null(),
+            "CVMetalTextureGetTexture returned null"
+        );
+        Ok(Self { buffer, texture })
+    }
+
+    fn size(&self) -> Size<DevicePixels> {
+        size(
+            DevicePixels::from(self.buffer.get_width() as i32),
+            DevicePixels::from(self.buffer.get_height() as i32),
+        )
+    }
+
+    fn texture(&self) -> &metal::TextureRef {
+        // SAFETY: `new` checked the pointer, and `self.texture` owns the texture it points at.
+        unsafe {
+            let texture = CVMetalTextureGetTexture(self.texture.as_concrete_TypeRef());
+            metal::TextureRef::from_ptr(texture as *mut _)
+        }
+    }
 }
 
 #[repr(C)]
@@ -509,6 +565,8 @@ impl MetalRenderer {
             core_video_texture_cache,
             window_scratch: ScratchTextures::default(),
             capture_scratch: ScratchTextures::default(),
+            surface_captures: HashMap::default(),
+            retired_captures: Vec::new(),
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -659,10 +717,12 @@ impl MetalRenderer {
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let instance_buffer = Cell::new(Some(writer.finish()));
+        let retired_captures = Cell::new(mem::take(&mut self.retired_captures));
         let block = ConcreteBlock::new(move |_| {
             if let Some(instance_buffer) = instance_buffer.take() {
                 instance_buffer_pool.lock().release(instance_buffer);
             }
+            drop(retired_captures.take());
         });
         let block = block.copy();
         command_buffer.add_completed_handler(&block);
@@ -701,7 +761,7 @@ impl MetalRenderer {
         read_texture_to_image(drawable.texture())
     }
 
-    /// Renders a scene into a fresh IOSurface-backed BGRA8 [`CVPixelBuffer`] and
+    /// Renders a scene into capture `capture`'s IOSurface-backed BGRA8 [`CVPixelBuffer`] and
     /// returns it without reading the pixels back to the CPU.
     ///
     /// The rendered frame stays in GPU/IOSurface memory, so it can be sampled
@@ -711,63 +771,44 @@ impl MetalRenderer {
     /// this is a production capability (not test-gated): the live GPU client
     /// produces a session thumbnail this way each frame the panel changes.
     ///
+    /// Each capture id keeps one buffer, rendered into again while `size` holds, and the
+    /// call returns once the work is committed: a frame that paints the buffer samples it
+    /// after the write, but the GPU may still be writing it when this returns, so a CPU
+    /// read of its pixels must wait for the GPU first.
+    ///
     /// [`render_scene_to_image`]: Self::render_scene_to_image
     pub fn render_scene_to_surface(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
+        capture: u64,
     ) -> Result<CVPixelBuffer> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_scene_to_surface: {:?}", size);
         }
-        let width = size.width.0 as usize;
-        let height = size.height.0 as usize;
+        if self
+            .surface_captures
+            .get(&capture)
+            .is_none_or(|kept| kept.size() != size)
+        {
+            let new = SurfaceCapture::new(&self.core_video_texture_cache, size)?;
+            if let Some(old) = self.surface_captures.insert(capture, new) {
+                self.retired_captures.push(old);
+            }
+        }
+        let kept = &self.surface_captures[&capture];
+        let (buffer, target) = (kept.buffer.clone(), kept.texture().to_owned());
 
-        // 1. Allocate an IOSurface-backed, Metal-compatible BGRA pixel buffer.
-        let pixel_buffer =
-            create_metal_surface_pixel_buffer(kCVPixelFormatType_32BGRA, width, height)?;
-
-        // 2. Wrap it as a Metal render-target texture via the CoreVideo texture
-        //    cache. The `kCVMetalTextureUsage` attribute is what grants
-        //    RenderTarget usage — without it the cache returns a sample-only
-        //    texture that cannot be attached as a color attachment.
-        let texture_attributes = bgra_render_target_attributes();
-        let cv_texture = self
-            .core_video_texture_cache
-            .create_texture_from_image(
-                pixel_buffer.as_concrete_TypeRef(),
-                Some(&texture_attributes),
-                MTLPixelFormat::BGRA8Unorm,
-                width,
-                height,
-                0,
-            )
-            .map_err(|cv_return| {
-                anyhow::anyhow!("CVMetalTextureCache create failed: CVReturn({cv_return})")
-            })?;
-        // SAFETY: `cv_texture` owns the CVMetalTexture; the borrowed MTLTexture is
-        // valid while `cv_texture` is alive. It is held until the end of this
-        // function, after the GPU work below completes.
-        let target_texture = unsafe {
-            let ptr = CVMetalTextureGetTexture(cv_texture.as_concrete_TypeRef());
-            anyhow::ensure!(!ptr.is_null(), "CVMetalTextureGetTexture returned null");
-            metal::TextureRef::from_ptr(ptr as *mut _)
-        };
-
-        // 3. Encode the frame into the surface's texture — the same path a window
-        //    frame takes: `render_frame` writes the instance data and hands the
-        //    instance buffer back to the pool once the GPU is done with it.
-        let command_buffer = self.render_frame(scene, target_texture, size, ScratchSet::Capture)?;
-
-        // Wait so the surface is fully rendered before a consumer samples it.
-        // The pixels live in the IOSurface — no read-back.
+        let command_buffer = self.render_frame(scene, &target, size, ScratchSet::Capture)?;
         command_buffer.commit();
-        command_buffer.wait_until_completed();
+        Ok(buffer)
+    }
 
-        // `cv_texture` is released only now, after the GPU finished writing the
-        // surface it wraps.
-        drop(cv_texture);
-        Ok(pixel_buffer)
+    /// Lets capture `capture`'s buffer go once the frames that sample it are done.
+    pub fn release_surface_capture(&mut self, capture: u64) {
+        if let Some(kept) = self.surface_captures.remove(&capture) {
+            self.retired_captures.push(kept);
+        }
     }
 
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
@@ -1623,9 +1664,16 @@ impl MetalRenderer {
             let bgra_texture;
             let y_texture;
             let cb_cr_texture;
-            if pixel_format == kCVPixelFormatType_32BGRA {
-                // Single-plane BGRA8 surface (e.g. produced by
-                // `render_scene_to_surface`): sample it directly.
+            let kept = self.surface_captures.values().find(|kept| {
+                kept.buffer.as_concrete_TypeRef() == surface.image_buffer.as_concrete_TypeRef()
+            });
+            if let Some(kept) = kept {
+                // A capture's buffer, sampled through the texture the capture wrote through.
+                command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state_bgra);
+                command_encoder
+                    .set_fragment_texture(SurfaceInputIndex::YTexture as u64, Some(kept.texture()));
+            } else if pixel_format == kCVPixelFormatType_32BGRA {
+                // Any other single-plane BGRA8 surface: sample it directly.
                 command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state_bgra);
                 bgra_texture = self
                     .core_video_texture_cache
@@ -2283,7 +2331,7 @@ mod surface_roundtrip_tests {
         source.finish();
 
         let surface = renderer
-            .render_scene_to_surface(&source, frame)
+            .render_scene_to_surface(&source, frame, 1)
             .expect("render_scene_to_surface should produce a BGRA surface");
         assert_eq!(surface.get_pixel_format(), kCVPixelFormatType_32BGRA);
         assert_eq!(surface.get_width(), 256);
@@ -2484,7 +2532,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             .expect("render a window frame");
 
         renderer
-            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64), 1)
             .expect("capture a smaller scene");
 
         let texture = renderer
@@ -2497,14 +2545,14 @@ fragment Out main_(float4 gl_FragCoord [[position]],
     fn should_reuse_the_capture_scratch_while_the_capture_size_holds() {
         let mut renderer = headless_renderer();
         renderer
-            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64), 1)
             .expect("capture once");
         let first = renderer
             .capture_path_texture()
             .map(|texture| texture.as_ptr());
 
         renderer
-            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64))
+            .render_scene_to_surface(&triangle_scene(50.0), device_size(64, 64), 1)
             .expect("capture again");
 
         let second = renderer
@@ -2524,7 +2572,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         scene.finish();
 
         renderer
-            .render_scene_to_surface(&scene, device_size(64, 64))
+            .render_scene_to_surface(&scene, device_size(64, 64), 1)
             .expect("capture a scene of quads");
 
         assert!(renderer.capture_path_texture().is_none());
@@ -2550,6 +2598,116 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             .expect("render a frame with a backdrop blur");
 
         assert!(renderer.window_backdrop_texture().is_some());
+    }
+
+    fn blue() -> Hsla {
+        Hsla {
+            h: 240.0 / 360.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        }
+    }
+
+    /// A 64x64 scene filled with `color`.
+    fn filled_scene(color: Hsla) -> Scene {
+        let mut scene = Scene::default();
+        quad(&mut scene, 0.0, 0.0, 64.0, 64.0, color);
+        scene.finish();
+        scene
+    }
+
+    /// The colour at the middle of `buffer` as a 64x64 frame paints it.
+    fn painted_middle(renderer: &mut MetalRenderer, buffer: CVPixelBuffer) -> image::Rgba<u8> {
+        let frame = px_bounds(0.0, 0.0, 64.0, 64.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: frame,
+            content_mask: ContentMask { bounds: frame },
+            image_buffer: buffer,
+        });
+        scene.finish();
+        let rendered = renderer
+            .render_scene_to_image(&scene, device_size(64, 64))
+            .expect("paint a captured surface");
+        *rendered.get_pixel(32, 32)
+    }
+
+    #[test]
+    fn should_capture_into_the_same_buffer_while_the_capture_size_holds() {
+        let mut renderer = headless_renderer();
+        let first = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture");
+
+        let second = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture again");
+
+        assert_eq!(first.as_concrete_TypeRef(), second.as_concrete_TypeRef());
+    }
+
+    #[test]
+    fn should_capture_into_a_new_buffer_when_the_capture_size_changes() {
+        let mut renderer = headless_renderer();
+        let first = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture");
+
+        let second = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(32, 32), 1)
+            .expect("capture at another size");
+
+        assert_ne!(first.as_concrete_TypeRef(), second.as_concrete_TypeRef());
+    }
+
+    #[test]
+    fn should_keep_each_capture_in_its_own_buffer() {
+        let mut renderer = headless_renderer();
+        let first = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture one");
+
+        let second = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 2)
+            .expect("capture two");
+
+        assert_ne!(first.as_concrete_TypeRef(), second.as_concrete_TypeRef());
+    }
+
+    #[test]
+    fn should_capture_into_a_new_buffer_after_the_capture_is_released() {
+        let mut renderer = headless_renderer();
+        let first = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture");
+        renderer.release_surface_capture(1);
+
+        let second = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture after the release");
+
+        assert_ne!(first.as_concrete_TypeRef(), second.as_concrete_TypeRef());
+    }
+
+    #[test]
+    fn should_paint_the_latest_scene_captured_into_a_kept_buffer() {
+        let mut renderer = headless_renderer();
+        let first = renderer
+            .render_scene_to_surface(&filled_scene(red()), device_size(64, 64), 1)
+            .expect("capture red");
+        painted_middle(&mut renderer, first);
+
+        let second = renderer
+            .render_scene_to_surface(&filled_scene(blue()), device_size(64, 64), 1)
+            .expect("capture blue");
+        let middle = painted_middle(&mut renderer, second);
+
+        assert!(
+            middle.0[2] > 180 && middle.0[0] < 80,
+            "the kept buffer should show the blue capture, got {middle:?}"
+        );
     }
 
     /// Builds a mock coding-session view out of plain quads (no text system): a
@@ -2670,7 +2828,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         build_mock_session_view(&mut view);
         view.finish();
         let surface = renderer
-            .render_scene_to_surface(&view, view_size)
+            .render_scene_to_surface(&view, view_size, 1)
             .expect("render mock session view to surface");
 
         let canvas = size(DevicePixels::from(1280), DevicePixels::from(640));
