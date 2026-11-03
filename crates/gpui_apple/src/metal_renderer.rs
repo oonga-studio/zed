@@ -22,7 +22,7 @@ use core_foundation::{
 };
 use core_video::{
     metal_texture::{CVMetalTexture, CVMetalTextureGetTexture, kCVMetalTextureUsage},
-    metal_texture_cache::CVMetalTextureCache,
+    metal_texture_cache::{CVMetalTextureCache, CVMetalTextureCacheKeys},
     pixel_buffer::{
         CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
         kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -168,9 +168,11 @@ pub struct MetalRenderer {
     capture_scratch: ScratchTextures,
     /// Each view capture's buffer, by the id its caller gives.
     surface_captures: HashMap<u64, SurfaceCapture>,
-    /// Captures replaced or released since the last frame, kept until a later frame's GPU work
-    /// completes, since frames already committed may still sample them.
+    /// Captures replaced or released since the last frame, held by the next frame, since frames
+    /// already committed may still sample them.
     retired_captures: Vec<SurfaceCapture>,
+    /// What each committed frame samples, until its GPU work completes.
+    frame_holds: Vec<FrameHold>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -226,6 +228,24 @@ impl SurfaceCapture {
             let texture = CVMetalTextureGetTexture(self.texture.as_concrete_TypeRef());
             metal::TextureRef::from_ptr(texture as *mut _)
         }
+    }
+}
+
+/// What one committed frame samples, held until its GPU work completes.
+struct FrameHold {
+    command_buffer: metal::CommandBuffer,
+    /// The textures the frame made on surfaces it paints. Each marks its surface in use, which
+    /// tells a buffer pool (a video decoder's) not to reuse it while the GPU reads it.
+    _surface_textures: Vec<CVMetalTexture>,
+    _retired_captures: Vec<SurfaceCapture>,
+}
+
+impl FrameHold {
+    fn completed(&self) -> bool {
+        matches!(
+            self.command_buffer.status(),
+            metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
+        )
     }
 }
 
@@ -535,7 +555,8 @@ impl MetalRenderer {
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache =
-            CVMetalTextureCache::new(None, device.clone(), None).unwrap();
+            CVMetalTextureCache::new(Some(&texture_cache_attributes()), device.clone(), None)
+                .unwrap();
 
         Self {
             device,
@@ -567,6 +588,7 @@ impl MetalRenderer {
             capture_scratch: ScratchTextures::default(),
             surface_captures: HashMap::default(),
             retired_captures: Vec::new(),
+            frame_holds: Vec::new(),
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -672,6 +694,11 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         set: ScratchSet,
     ) -> Result<metal::CommandBuffer> {
+        // Release what completed frames painted, then let the cache drop the textures whose
+        // buffers are gone.
+        self.frame_holds.retain(|hold| !hold.completed());
+        self.core_video_texture_cache.flush(0);
+
         let scratch = match set {
             ScratchSet::Window => &mut self.window_scratch,
             ScratchSet::Capture => &mut self.capture_scratch,
@@ -706,27 +733,32 @@ impl MetalRenderer {
                 scene.surfaces.len(),
             )
         })?;
+        let mut surface_textures = Vec::new();
         let command_buffer = self.draw_primitives_to_texture(
             scene,
             scratch,
             &instance_bindings,
             &mut writer,
+            &mut surface_textures,
             texture,
             viewport_size,
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let instance_buffer = Cell::new(Some(writer.finish()));
-        let retired_captures = Cell::new(mem::take(&mut self.retired_captures));
         let block = ConcreteBlock::new(move |_| {
             if let Some(instance_buffer) = instance_buffer.take() {
                 instance_buffer_pool.lock().release(instance_buffer);
             }
-            drop(retired_captures.take());
         });
         let block = block.copy();
         command_buffer.add_completed_handler(&block);
 
+        self.frame_holds.push(FrameHold {
+            command_buffer: command_buffer.clone(),
+            _surface_textures: surface_textures,
+            _retired_captures: mem::take(&mut self.retired_captures),
+        });
         Ok(command_buffer)
     }
 
@@ -899,6 +931,7 @@ impl MetalRenderer {
         scratch: &ScratchTextures,
         instance_bindings: &InstanceBindings,
         writer: &mut InstanceBufferWriter,
+        surface_textures: &mut Vec<CVMetalTexture>,
         texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
@@ -1022,6 +1055,7 @@ impl MetalRenderer {
                     &scene.surfaces[range.clone()],
                     range.start,
                     instance_bindings,
+                    surface_textures,
                     viewport_size,
                     command_encoder,
                 ),
@@ -1619,6 +1653,7 @@ impl MetalRenderer {
         surfaces: &[PaintSurface],
         first_surface: usize,
         instance_bindings: &InstanceBindings,
+        surface_textures: &mut Vec<CVMetalTexture>,
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
     ) {
@@ -1658,12 +1693,6 @@ impl MetalRenderer {
                 &texture_size as *const Size<DevicePixels> as *const _,
             );
 
-            // These CVMetalTextures must outlive the draw call below (the command
-            // encoder retains the underlying MTLTextures at encode time), so they
-            // are bound in the loop-body scope, not the branch.
-            let bgra_texture;
-            let y_texture;
-            let cb_cr_texture;
             let kept = self.surface_captures.values().find(|kept| {
                 kept.buffer.as_concrete_TypeRef() == surface.image_buffer.as_concrete_TypeRef()
             });
@@ -1675,7 +1704,7 @@ impl MetalRenderer {
             } else if pixel_format == kCVPixelFormatType_32BGRA {
                 // Any other single-plane BGRA8 surface: sample it directly.
                 command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state_bgra);
-                bgra_texture = self
+                let bgra_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
                         surface.image_buffer.as_concrete_TypeRef(),
@@ -1690,12 +1719,13 @@ impl MetalRenderer {
                     let texture = CVMetalTextureGetTexture(bgra_texture.as_concrete_TypeRef());
                     Some(metal::TextureRef::from_ptr(texture as *mut _))
                 });
+                surface_textures.push(bgra_texture);
             } else {
                 // YUV 4:2:0 biplanar surface (e.g. a decoded video frame):
                 // convert to RGB in the fragment shader from its two planes.
                 assert_eq!(pixel_format, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
                 command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
-                y_texture = self
+                let y_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
                         surface.image_buffer.as_concrete_TypeRef(),
@@ -1706,7 +1736,7 @@ impl MetalRenderer {
                         0,
                     )
                     .unwrap();
-                cb_cr_texture = self
+                let cb_cr_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
                         surface.image_buffer.as_concrete_TypeRef(),
@@ -1728,6 +1758,7 @@ impl MetalRenderer {
                         Some(metal::TextureRef::from_ptr(texture as *mut _))
                     },
                 );
+                surface_textures.extend([y_texture, cb_cr_texture]);
             }
 
             command_encoder.draw_primitives_instanced_base_instance(
@@ -1830,6 +1861,14 @@ fn create_metal_surface_pixel_buffer(
 /// render-target-capable Metal texture. The `kCVMetalTextureUsage` value carries
 /// the `MTLTextureUsage` bits; without `RenderTarget` the cache returns a
 /// sample-only texture that cannot be attached as a color attachment.
+/// A texture cache that lets a texture go at the first flush after it and its buffer are
+/// released. With the default age of a second, every video frame and replaced surface painted
+/// in the last second stays in memory.
+fn texture_cache_attributes() -> CFDictionary<CFString, CFType> {
+    let age_key = CFString::from(CVMetalTextureCacheKeys::MaximumTextureAge);
+    CFDictionary::from_CFType_pairs(&[(age_key, CFNumber::from(0.0).into_CFType())])
+}
+
 fn bgra_render_target_attributes() -> CFDictionary<CFString, CFType> {
     let usage_key: CFString = unsafe { CFString::wrap_under_get_rule(kCVMetalTextureUsage) };
     let usage_bits = (MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead).bits() as i64;
@@ -2707,6 +2746,96 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         assert!(
             middle.0[2] > 180 && middle.0[0] < 80,
             "the kept buffer should show the blue capture, got {middle:?}"
+        );
+    }
+
+    /// The references left on a painted buffer's IOSurface once the buffer is dropped and a
+    /// later frame is drawn, besides the one this takes to watch it. Each frame runs in its own
+    /// autorelease pool, as the app's run loop gives it one, since Metal autoreleases the
+    /// command buffer that holds a frame's textures.
+    fn references_left_after_painting(pixel_format: u32) -> isize {
+        use core_foundation::base::{CFGetRetainCount, CFRelease, CFRetain, CFTypeRef};
+
+        let mut renderer = headless_renderer();
+        let buffer =
+            create_metal_surface_pixel_buffer(pixel_format, 64, 64).expect("make a surface buffer");
+        // SAFETY: the IOSurface lives as long as `buffer`, and the retain keeps it past that.
+        let surface = unsafe {
+            let surface = core_video::pixel_buffer_io_surface::CVPixelBufferGetIOSurface(
+                buffer.as_concrete_TypeRef(),
+            ) as CFTypeRef;
+            CFRetain(surface);
+            surface
+        };
+
+        objc::rc::autoreleasepool(|| {
+            painted_middle(&mut renderer, buffer);
+        });
+        objc::rc::autoreleasepool(|| {
+            renderer
+                .render_scene_to_image(&filled_scene(blue()), device_size(64, 64))
+                .expect("draw a later frame");
+        });
+
+        // SAFETY: `surface` holds the reference taken above.
+        unsafe {
+            let left = CFGetRetainCount(surface) - 1;
+            CFRelease(surface);
+            left
+        }
+    }
+
+    #[test]
+    fn should_keep_a_painted_surface_in_use_until_its_frame_completes() {
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceGetUseCount(surface: core_foundation::base::CFTypeRef) -> i32;
+        }
+        let mut renderer = headless_renderer();
+        let buffer =
+            create_metal_surface_pixel_buffer(kCVPixelFormatType_32BGRA, 64, 64).expect("buffer");
+        // SAFETY: the IOSurface lives as long as `buffer`, which outlives every use below.
+        let use_count = || unsafe {
+            IOSurfaceGetUseCount(
+                core_video::pixel_buffer_io_surface::CVPixelBufferGetIOSurface(
+                    buffer.as_concrete_TypeRef(),
+                ) as _,
+            )
+        };
+        let idle = use_count();
+        let frame = px_bounds(0.0, 0.0, 64.0, 64.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: frame,
+            content_mask: ContentMask { bounds: frame },
+            image_buffer: buffer.clone(),
+        });
+        scene.finish();
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        descriptor.set_width(64);
+        descriptor.set_height(64);
+        descriptor.set_usage(MTLTextureUsage::RenderTarget);
+        let target = renderer.device.new_texture(&descriptor);
+
+        let _pending = renderer
+            .render_frame(&scene, &target, device_size(64, 64), ScratchSet::Window)
+            .expect("encode a frame");
+
+        assert!(use_count() > idle, "{} should exceed {idle}", use_count());
+    }
+
+    #[test]
+    fn should_let_a_painted_bgra_surface_go_once_a_later_frame_is_drawn() {
+        assert_eq!(references_left_after_painting(kCVPixelFormatType_32BGRA), 0);
+    }
+
+    #[test]
+    fn should_let_a_painted_video_surface_go_once_a_later_frame_is_drawn() {
+        assert_eq!(
+            references_left_after_painting(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            0
         );
     }
 
