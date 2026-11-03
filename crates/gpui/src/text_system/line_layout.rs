@@ -485,6 +485,15 @@ struct FrameCache {
     used_wrapped_lines_by_hash: Vec<Arc<HashedCacheKey>>,
 }
 
+/// A pair of frames kept apart from a [`LineLayoutCache`]'s own and swapped in with
+/// [`LineLayoutCache::swap_frames`], so a view laid out outside the window's frames — a view
+/// capture — keeps its layouts between layouts and never touches the window's.
+#[derive(Default)]
+pub(crate) struct LineLayoutFrames {
+    previous: FrameCache,
+    current: FrameCache,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LineLayoutIndex {
     lines_index: usize,
@@ -563,6 +572,12 @@ impl LineLayoutCache {
         current_frame
             .used_wrapped_lines_by_hash
             .truncate(index.wrapped_lines_by_hash_index);
+    }
+
+    /// Exchanges this cache's previous and current frames with `frames`.
+    pub fn swap_frames(&self, frames: &mut LineLayoutFrames) {
+        std::mem::swap(&mut *self.previous_frame.lock(), &mut frames.previous);
+        std::mem::swap(&mut *self.current_frame.write(), &mut frames.current);
     }
 
     pub fn finish_frame(&self) {
@@ -1074,6 +1089,24 @@ mod tests {
             run_ix: 0,
             glyph_ix,
         }
+    }
+
+    #[test]
+    fn should_keep_a_swapped_out_frame_pair_through_the_caches_own_frames() {
+        let cache = LineLayoutCache::new(Arc::new(crate::NoopTextSystem::new()));
+        let mut apart = LineLayoutFrames::default();
+        cache.swap_frames(&mut apart);
+        let first = cache.layout_line("captured", px(14.), &[], None);
+        cache.finish_frame();
+        cache.swap_frames(&mut apart);
+
+        cache.layout_line("live", px(14.), &[], None);
+        cache.finish_frame();
+        cache.finish_frame();
+
+        cache.swap_frames(&mut apart);
+        let second = cache.layout_line("captured", px(14.), &[], None);
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

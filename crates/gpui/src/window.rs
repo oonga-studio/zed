@@ -1139,6 +1139,10 @@ pub struct Window {
     is_minimizable: bool,
     sprite_atlas: Arc<dyn PlatformAtlas>,
     text_system: Arc<WindowTextSystem>,
+    /// Each captured view's own line layout frames, swapped in for its capture so the capture
+    /// reuses the lines it shaped last time and leaves the window's frames alone.
+    #[cfg(target_os = "macos")]
+    captured_line_layouts: FxHashMap<EntityId, crate::LineLayoutFrames>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1831,6 +1835,8 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             text_system,
+            #[cfg(target_os = "macos")]
+            captured_line_layouts: FxHashMap::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -2513,6 +2519,7 @@ impl Window {
     #[cfg(target_os = "macos")]
     fn capture_view_scene(&mut self, view: AnyView, size: Size<Pixels>, cx: &mut App) -> Scene {
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let view_id = view.entity_id();
 
         // Swap a throwaway frame in for the capture so the live `next_frame` (and the
         // `rendered_frame` it later becomes) are never touched, and point the viewport at
@@ -2520,6 +2527,17 @@ impl Window {
         let scratch = Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone()));
         let saved_next = mem::replace(&mut self.next_frame, scratch);
         let saved_viewport = mem::replace(&mut self.viewport_size, size);
+
+        // Swap the view's own line layout frames in, so the capture reuses the lines it shaped
+        // last time and the window's frames, which a live frame reuses by index, stay as they were.
+        let mut line_layouts = self
+            .captured_line_layouts
+            .remove(&view_id)
+            .unwrap_or_default();
+        self.text_system().swap_layout_frames(&mut line_layouts);
+        // A cached view inside the capture may find the live frame's state, whose ranges point
+        // into the window's frames; refreshing makes it lay out afresh.
+        let saved_refreshing = mem::replace(&mut self.refreshing, true);
 
         // Lay the root out the way `draw_roots` lays out a window root: an auto-sized root
         // stretches to fill the capture size, so the capture matches the on-screen frame.
@@ -2537,6 +2555,8 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::None);
 
         self.text_system().finish_frame();
+        self.text_system().swap_layout_frames(&mut line_layouts);
+        self.captured_line_layouts.insert(view_id, line_layouts);
         self.layout_engine.as_mut().unwrap().clear();
 
         // Sort the scene into draw order, as a live frame's `finish` does: the renderer takes each
@@ -2550,10 +2570,17 @@ impl Window {
         // the clear this capture owes; a capture nested inside a draw defers it to that draw.
         self.next_frame = saved_next;
         self.viewport_size = saved_viewport;
+        self.refreshing = saved_refreshing;
         drop(root);
         arena_scope.exit(&cx.element_arena).clear(cx);
 
         scene
+    }
+
+    /// Drops what the window keeps between captures of `view`, once it is captured no more.
+    #[cfg(target_os = "macos")]
+    pub fn release_view_capture(&mut self, view: EntityId) {
+        self.captured_line_layouts.remove(&view);
     }
 
     /// Set the content size of the window, in layout pixels.
@@ -7926,8 +7953,8 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 mod view_capture_tests {
     use crate::{
-        Context, Hsla, IntoElement, ParentElement, PrimitiveBatch, Render, Scene, Styled,
-        TestAppContext, Window, div, hsla, px, size,
+        AppContext, Context, Entity, Hsla, IntoElement, ParentElement, PrimitiveBatch, Render,
+        Scene, StyleRefinement, Styled, TestAppContext, Window, div, hsla, px, size,
     };
 
     /// A view whose only content is a full-viewport solid background quad — so the
@@ -8078,6 +8105,104 @@ mod view_capture_tests {
                 scene.shader_passes[range].iter().map(|p| p.order).collect()
             }
         }
+    }
+
+    /// A view of `count` lines of text.
+    struct Lines {
+        count: usize,
+    }
+
+    impl Render for Lines {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().children((0..self.count).map(|ix| div().child(format!("line {ix}"))))
+        }
+    }
+
+    /// A root showing a `Lines` view through the view cache, so a redraw that leaves the
+    /// lines clean reuses their previous frame's layouts.
+    struct CachedHost {
+        lines: Entity<Lines>,
+    }
+
+    impl Render for CachedHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.lines
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn should_redraw_a_cached_view_after_capturing_another_view(cx: &mut TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_window, cx| CachedHost {
+            lines: cx.new(|_| Lines { count: 20 }),
+        });
+        let other = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
+        cx.update(|window, app| window.draw(app).clear(app));
+        cx.update(|window, app| {
+            window.capture_view_scene(other.into(), size(px(200.0), px(200.0)), app);
+        });
+
+        cx.update(|window, app| {
+            host.update(app, |_, cx| cx.notify());
+            window.draw(app).clear(app);
+        });
+    }
+
+    /// A capture of a view the live frame drew finds the live frame's state for the cached views
+    /// inside it, whose ranges point into the window's line layouts, not the capture's.
+    #[gpui::test]
+    fn should_lay_out_a_captured_view_afresh_when_the_live_frame_drew_it(cx: &mut TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_window, cx| CachedHost {
+            lines: cx.new(|_| Lines { count: 20 }),
+        });
+        cx.update(|window, app| window.draw(app).clear(app));
+
+        cx.update(|window, app| {
+            let size = window.viewport_size();
+            window.capture_view_scene(host.into(), size, app);
+        });
+    }
+
+    #[gpui::test]
+    fn should_keep_a_views_line_layouts_after_its_capture(cx: &mut TestAppContext) {
+        let (_host, cx) = cx.add_window_view(|_window, _cx| SolidPanel {
+            color: hsla(0.0, 0.0, 0.0, 1.0),
+        });
+        let lines = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
+
+        cx.update(|window, app| {
+            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), app);
+        });
+
+        let kept = cx.update(|window, _app| {
+            window
+                .captured_line_layouts
+                .contains_key(&lines.entity_id())
+        });
+        assert!(kept);
+    }
+
+    #[gpui::test]
+    fn should_forget_a_views_line_layouts_once_its_capture_is_released(cx: &mut TestAppContext) {
+        let (_host, cx) = cx.add_window_view(|_window, _cx| SolidPanel {
+            color: hsla(0.0, 0.0, 0.0, 1.0),
+        });
+        let lines = cx.update(|_window, app| app.new(|_| Lines { count: 1 }));
+        cx.update(|window, app| {
+            window.capture_view_scene(lines.clone().into(), size(px(200.0), px(200.0)), app);
+        });
+
+        cx.update(|window, _app| window.release_view_capture(lines.entity_id()));
+
+        let kept = cx.update(|window, _app| {
+            window
+                .captured_line_layouts
+                .contains_key(&lines.entity_id())
+        });
+        assert!(!kept);
     }
 
     /// The renderer takes each next batch from whichever primitive list's head has the lowest
