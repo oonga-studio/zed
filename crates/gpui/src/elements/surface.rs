@@ -97,8 +97,10 @@ impl Element for Surface {
             SurfaceSource::Surface(surface) => {
                 let size = crate::size(surface.get_width().into(), surface.get_height().into());
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
-                // TODO: Add support for corner_radii
-                window.paint_surface(new_bounds, surface.clone());
+                let mut style = Style::default();
+                style.refine(&self.style);
+                let corner_radii = style.corner_radii.to_pixels(window.rem_size());
+                window.paint_surface(new_bounds, corner_radii, surface.clone());
             }
             #[allow(unreachable_patterns)]
             _ => {}
@@ -117,5 +119,59 @@ impl IntoElement for Surface {
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::{Pixels, ScaledPixels, TestAppContext, point, px, size};
+    use core_video::pixel_buffer::kCVPixelFormatType_32BGRA;
+
+    /// The top-left corner size a 100x100 surface is painted with under `style`, and the window's
+    /// scale, which that size is in.
+    fn painted_corner(
+        style: impl Fn(Surface) -> Surface + 'static,
+        cx: &mut TestAppContext,
+    ) -> (ScaledPixels, f32) {
+        let buffer = CVPixelBuffer::new(kCVPixelFormatType_32BGRA, 100, 100, None)
+            .expect("a pixel buffer for the test");
+        let window = cx.add_empty_window();
+        window.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(100.)),
+            move |_, _| style(surface(buffer.clone()).size_full()).into_any_element(),
+        );
+        window.update(|window, _| {
+            let painted = window
+                .rendered_frame
+                .scene
+                .surfaces
+                .last()
+                .expect("the surface was painted");
+            (painted.corner_radii.top_left, window.scale_factor())
+        })
+    }
+
+    fn scaled(size: f32, scale: f32) -> ScaledPixels {
+        Pixels::from(size).scale(scale)
+    }
+
+    #[crate::test]
+    fn should_paint_a_surface_with_the_corner_size_of_its_style(cx: &mut TestAppContext) {
+        let (corner, scale) = painted_corner(|surface| surface.rounded(px(10.)), cx);
+        assert_eq!(corner, scaled(10., scale));
+    }
+
+    #[crate::test]
+    fn should_paint_a_surface_square_when_its_style_names_no_corner_size(cx: &mut TestAppContext) {
+        let (corner, scale) = painted_corner(|surface| surface, cx);
+        assert_eq!(corner, scaled(0., scale));
+    }
+
+    #[crate::test]
+    fn should_keep_a_surfaces_corners_within_half_its_size(cx: &mut TestAppContext) {
+        let (corner, scale) = painted_corner(|surface| surface.rounded(px(500.)), cx);
+        assert_eq!(corner, scaled(50., scale));
     }
 }

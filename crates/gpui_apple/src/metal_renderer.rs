@@ -7,8 +7,8 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, ShaderPass, Size, point, size,
+    AtlasTextureId, Background, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, Path,
+    Point, PrimitiveBatch, ScaledPixels, Scene, ShaderPass, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -1679,6 +1679,11 @@ impl MetalRenderer {
             mem::size_of_val(&viewport_size) as u64,
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
+        command_encoder.set_fragment_buffer(
+            SurfaceInputIndex::Surfaces as u64,
+            Some(&instance_bindings.surfaces.buffer),
+            instance_bindings.surfaces.offset as u64,
+        );
 
         for (index, surface) in surfaces.iter().enumerate() {
             let texture_size = size(
@@ -2041,6 +2046,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
+            corner_radii: surface.corner_radii,
         }))?,
     })
 }
@@ -2255,6 +2261,7 @@ pub struct PathSprite {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -2383,6 +2390,7 @@ mod surface_roundtrip_tests {
             order: 0,
             bounds: box_bounds,
             content_mask: ContentMask { bounds: box_bounds },
+            corner_radii: Corners::default(),
             image_buffer: surface,
         });
         composed.finish();
@@ -2664,6 +2672,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             order: 0,
             bounds: frame,
             content_mask: ContentMask { bounds: frame },
+            corner_radii: Corners::default(),
             image_buffer: buffer,
         });
         scene.finish();
@@ -2809,6 +2818,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             order: 0,
             bounds: frame,
             content_mask: ContentMask { bounds: frame },
+            corner_radii: Corners::default(),
             image_buffer: buffer.clone(),
         });
         scene.finish();
@@ -2977,6 +2987,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
                 order: 0,
                 bounds: b,
                 content_mask: ContentMask { bounds: b },
+                corner_radii: Corners::default(),
                 image_buffer: surface.clone(),
             });
         };
@@ -2997,17 +3008,8 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         println!("WROTE {out} ({}x{})", image.width(), image.height());
     }
 
-    /// Regression smoke test for the YUV branch of `draw_surfaces` (the path the
-    /// BGRA work refactored): build an NV12 (4:2:0 biplanar) surface with a known
-    /// luma + neutral chroma, paint it scaled into a box, and assert the box
-    /// renders a light gray while the surround stays black — proving the YUV
-    /// branch still routes, samples both planes, and converts to RGB.
-    #[test]
-    fn paints_a_yuv_biplanar_surface_through_the_yuv_branch() {
-        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
-        let mut renderer = MetalRenderer::new_headless(pool);
-
-        // 64x64 NV12: Y=180 everywhere, Cb=Cr=128 (neutral) → a light gray.
+    /// A 64x64 NV12 surface: Y=180 everywhere, Cb=Cr=128 (neutral) → a light gray.
+    fn light_gray_nv12_surface() -> CVPixelBuffer {
         let (w, h) = (64usize, 64usize);
         let yuv =
             create_metal_surface_pixel_buffer(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, w, h)
@@ -3035,6 +3037,104 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             }
             assert_eq!(yuv.unlock_base_address(0), 0, "unlock nv12 base address");
         }
+        yuv
+    }
+
+    /// A blue frame with `surface` painted over it in a 64x64 box at (32,32), its corners 16 in size.
+    fn paint_rounded_over_blue(
+        renderer: &mut MetalRenderer,
+        surface: CVPixelBuffer,
+    ) -> image::RgbaImage {
+        let frame = size(DevicePixels::from(128), DevicePixels::from(128));
+        let box_bounds = px_bounds(32.0, 32.0, 64.0, 64.0);
+        let blue = Hsla {
+            h: 240.0 / 360.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(px_bounds(0.0, 0.0, 128.0, 128.0), blue));
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: box_bounds,
+            content_mask: ContentMask { bounds: box_bounds },
+            corner_radii: Corners::all(ScaledPixels(16.0)),
+            image_buffer: surface,
+        });
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, frame)
+            .expect("render the rounded surface")
+    }
+
+    fn is_blue(pixel: &image::Rgba<u8>) -> bool {
+        pixel.0[2] > 180 && pixel.0[0] < 80 && pixel.0[1] < 80
+    }
+
+    #[test]
+    fn should_leave_the_corners_of_a_rounded_bgra_surface_to_what_lies_under_it() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let red = Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 1.0,
+        };
+        let mut source = Scene::default();
+        source.insert_primitive(solid_quad(px_bounds(0.0, 0.0, 64.0, 64.0), red));
+        source.finish();
+        let frame = size(DevicePixels::from(64), DevicePixels::from(64));
+        let surface = renderer
+            .render_scene_to_surface(&source, frame, 1)
+            .expect("render the red surface");
+
+        let rendered = paint_rounded_over_blue(&mut renderer, surface);
+
+        let is_red =
+            |pixel: &image::Rgba<u8>| pixel.0[0] > 180 && pixel.0[1] < 80 && pixel.0[2] < 80;
+        for (x, y) in [(33, 33), (94, 33), (33, 94), (94, 94)] {
+            let corner = rendered.get_pixel(x, y);
+            assert!(is_blue(corner), "the corner at {x},{y} shows {corner:?}");
+        }
+        for (x, y) in [(64, 64), (64, 32), (32, 64), (95, 64), (64, 95)] {
+            let inside = rendered.get_pixel(x, y);
+            assert!(is_red(inside), "the surface at {x},{y} shows {inside:?}");
+        }
+    }
+
+    #[test]
+    fn should_leave_the_corners_of_a_rounded_yuv_surface_to_what_lies_under_it() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+
+        let rendered = paint_rounded_over_blue(&mut renderer, light_gray_nv12_surface());
+
+        let is_gray = |pixel: &image::Rgba<u8>| {
+            let [r, g, b, _] = pixel.0;
+            r.min(g).min(b) > 100 && r.max(g).max(b) - r.min(g).min(b) < 50
+        };
+        for (x, y) in [(33, 33), (94, 33), (33, 94), (94, 94)] {
+            let corner = rendered.get_pixel(x, y);
+            assert!(is_blue(corner), "the corner at {x},{y} shows {corner:?}");
+        }
+        for (x, y) in [(64, 64), (64, 32), (32, 64), (95, 64), (64, 95)] {
+            let inside = rendered.get_pixel(x, y);
+            assert!(is_gray(inside), "the surface at {x},{y} shows {inside:?}");
+        }
+    }
+
+    /// Regression smoke test for the YUV branch of `draw_surfaces` (the path the
+    /// BGRA work refactored): build an NV12 (4:2:0 biplanar) surface with a known
+    /// luma + neutral chroma, paint it scaled into a box, and assert the box
+    /// renders a light gray while the surround stays black — proving the YUV
+    /// branch still routes, samples both planes, and converts to RGB.
+    #[test]
+    fn paints_a_yuv_biplanar_surface_through_the_yuv_branch() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let yuv = light_gray_nv12_surface();
 
         let frame = size(DevicePixels::from(128), DevicePixels::from(128));
         let box_bounds = px_bounds(32.0, 32.0, 64.0, 64.0);
@@ -3043,6 +3143,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             order: 0,
             bounds: box_bounds,
             content_mask: ContentMask { bounds: box_bounds },
+            corner_radii: Corners::default(),
             image_buffer: yuv,
         });
         scene.finish();

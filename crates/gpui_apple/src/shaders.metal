@@ -926,15 +926,23 @@ fragment float4 backdrop_blur_fragment(
 }
 
 struct SurfaceVertexOutput {
+  uint surface_id [[flat]];
   float4 position [[position]];
   float2 texture_position;
   float clip_distance [[clip_distance]][4];
 };
 
 struct SurfaceFragmentInput {
+  uint surface_id [[flat]];
   float4 position [[position]];
   float2 texture_position;
 };
+
+// How much of a pixel the surface covers: none past its rounded corners, with a 1px antialiased edge.
+float surface_coverage(SurfaceFragmentInput input, constant SurfaceBounds *surfaces) {
+  SurfaceBounds surface = surfaces[input.surface_id];
+  return saturate(0.5 - quad_sdf(input.position.xy, surface.bounds, surface.corner_radii));
+}
 
 vertex SurfaceVertexOutput surface_vertex(
     uint unit_vertex_id [[vertex_id]], uint surface_id [[instance_id]],
@@ -954,12 +962,15 @@ vertex SurfaceVertexOutput surface_vertex(
   // to the current vertex of the unit triangle.
   float2 texture_position = unit_vertex;
   return SurfaceVertexOutput{
+      surface_id,
       device_position,
       texture_position,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
+                                 constant SurfaceBounds *surfaces
+                                 [[buffer(SurfaceInputIndex_Surfaces)]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],
                                  texture2d<float> cb_cr_texture
@@ -974,7 +985,9 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcrToRGBTransform * ycbcr;
+  float4 color = ycbcrToRGBTransform * ycbcr;
+  color.a *= surface_coverage(input, surfaces);
+  return color;
 }
 
 // Samples a single-plane BGRA8 surface (e.g. one produced by
@@ -982,10 +995,14 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
 // swizzled into RGBA component order, so the sampled value is returned as-is.
 // Reuses `surface_vertex` and the YTexture slot for its lone texture binding.
 fragment float4 surface_fragment_bgra(SurfaceFragmentInput input [[stage_in]],
+                                      constant SurfaceBounds *surfaces
+                                      [[buffer(SurfaceInputIndex_Surfaces)]],
                                       texture2d<float> bgra_texture
                                       [[texture(SurfaceInputIndex_YTexture)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
-  return bgra_texture.sample(texture_sampler, input.texture_position);
+  float4 color = bgra_texture.sample(texture_sampler, input.texture_position);
+  color.a *= surface_coverage(input, surfaces);
+  return color;
 }
 
 struct ShaderPassVertexOutput {
