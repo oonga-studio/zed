@@ -100,7 +100,9 @@ impl Element for Surface {
                 let mut style = Style::default();
                 style.refine(&self.style);
                 let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                window.paint_surface(new_bounds, corner_radii, surface.clone());
+                window.with_element_opacity(style.opacity, |window| {
+                    window.paint_surface(new_bounds, corner_radii, surface.clone())
+                });
             }
             #[allow(unreachable_patterns)]
             _ => {}
@@ -125,22 +127,25 @@ impl Styled for Surface {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::{Pixels, ScaledPixels, TestAppContext, point, px, size};
+    use crate::{
+        AnyElement, PaintSurface, ParentElement, Pixels, ScaledPixels, TestAppContext, div, point,
+        px, size,
+    };
     use core_video::pixel_buffer::kCVPixelFormatType_32BGRA;
 
-    /// The top-left corner size a 100x100 surface is painted with under `style`, and the window's
-    /// scale, which that size is in.
-    fn painted_corner(
-        style: impl Fn(Surface) -> Surface + 'static,
+    /// What a 100x100 surface is painted as where `place` puts it, and the window's scale, which
+    /// its sizes are in.
+    fn painted_surface(
+        place: impl Fn(Surface) -> AnyElement + 'static,
         cx: &mut TestAppContext,
-    ) -> (ScaledPixels, f32) {
+    ) -> (PaintSurface, f32) {
         let buffer = CVPixelBuffer::new(kCVPixelFormatType_32BGRA, 100, 100, None)
             .expect("a pixel buffer for the test");
         let window = cx.add_empty_window();
         window.draw(
             point(px(0.), px(0.)),
             size(px(100.), px(100.)),
-            move |_, _| style(surface(buffer.clone()).size_full()).into_any_element(),
+            move |_, _| place(surface(buffer.clone()).size_full()),
         );
         window.update(|window, _| {
             let painted = window
@@ -149,8 +154,46 @@ mod tests {
                 .surfaces
                 .last()
                 .expect("the surface was painted");
-            (painted.corner_radii.top_left, window.scale_factor())
+            (painted.clone(), window.scale_factor())
         })
+    }
+
+    /// The top-left corner size a 100x100 surface is painted with under `style`, and the window's
+    /// scale, which that size is in.
+    fn painted_corner(
+        style: impl Fn(Surface) -> Surface + 'static,
+        cx: &mut TestAppContext,
+    ) -> (ScaledPixels, f32) {
+        let (painted, scale) =
+            painted_surface(move |surface| style(surface).into_any_element(), cx);
+        (painted.corner_radii.top_left, scale)
+    }
+
+    #[crate::test]
+    fn should_paint_a_surface_at_the_opacity_of_the_element_it_is_in(cx: &mut TestAppContext) {
+        let (painted, _) = painted_surface(
+            |surface| {
+                div()
+                    .size_full()
+                    .opacity(0.4)
+                    .child(surface)
+                    .into_any_element()
+            },
+            cx,
+        );
+        assert_eq!(painted.opacity, 0.4);
+    }
+
+    #[crate::test]
+    fn should_paint_a_surface_at_the_opacity_of_its_style(cx: &mut TestAppContext) {
+        let (painted, _) = painted_surface(|surface| surface.opacity(0.4).into_any_element(), cx);
+        assert_eq!(painted.opacity, 0.4);
+    }
+
+    #[crate::test]
+    fn should_paint_a_surface_opaque_when_nothing_fades_it(cx: &mut TestAppContext) {
+        let (painted, _) = painted_surface(|surface| surface.into_any_element(), cx);
+        assert_eq!(painted.opacity, 1.0);
     }
 
     fn scaled(size: f32, scale: f32) -> ScaledPixels {

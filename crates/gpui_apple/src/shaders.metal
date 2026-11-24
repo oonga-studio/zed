@@ -938,10 +938,12 @@ struct SurfaceFragmentInput {
   float2 texture_position;
 };
 
-// How much of a pixel the surface covers: none past its rounded corners, with a 1px antialiased edge.
+// How much of a pixel the surface covers: none past its rounded corners, with a 1px antialiased
+// edge, faded by the surface's opacity.
 float surface_coverage(SurfaceFragmentInput input, constant SurfaceBounds *surfaces) {
   SurfaceBounds surface = surfaces[input.surface_id];
-  return saturate(0.5 - quad_sdf(input.position.xy, surface.bounds, surface.corner_radii));
+  float shape = saturate(0.5 - quad_sdf(input.position.xy, surface.bounds, surface.corner_radii));
+  return shape * surface.opacity;
 }
 
 vertex SurfaceVertexOutput surface_vertex(

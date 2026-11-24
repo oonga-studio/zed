@@ -4816,7 +4816,8 @@ impl Window {
         Ok(())
     }
 
-    /// Paint a surface into the scene for the next frame at the current z-index.
+    /// Paint a surface into the scene for the next frame at the current z-index, faded by the
+    /// opacity of the elements it is painted in.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(target_os = "macos")]
@@ -4840,6 +4841,7 @@ impl Window {
             bounds,
             content_mask,
             corner_radii,
+            opacity: self.element_opacity(),
             image_buffer,
         });
     }

@@ -2047,6 +2047,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
             bounds: surface.bounds,
             content_mask: surface.content_mask,
             corner_radii: surface.corner_radii,
+            opacity: surface.opacity,
         }))?,
     })
 }
@@ -2256,12 +2257,13 @@ pub struct PathSprite {
     pub bounds: Bounds<ScaledPixels>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[repr(C)]
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub opacity: f32,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -2391,6 +2393,7 @@ mod surface_roundtrip_tests {
             bounds: box_bounds,
             content_mask: ContentMask { bounds: box_bounds },
             corner_radii: Corners::default(),
+            opacity: 1.0,
             image_buffer: surface,
         });
         composed.finish();
@@ -2673,6 +2676,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             bounds: frame,
             content_mask: ContentMask { bounds: frame },
             corner_radii: Corners::default(),
+            opacity: 1.0,
             image_buffer: buffer,
         });
         scene.finish();
@@ -2819,6 +2823,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             bounds: frame,
             content_mask: ContentMask { bounds: frame },
             corner_radii: Corners::default(),
+            opacity: 1.0,
             image_buffer: buffer.clone(),
         });
         scene.finish();
@@ -2988,6 +2993,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
                 bounds: b,
                 content_mask: ContentMask { bounds: b },
                 corner_radii: Corners::default(),
+                opacity: 1.0,
                 image_buffer: surface.clone(),
             });
         };
@@ -3040,10 +3046,13 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         yuv
     }
 
-    /// A blue frame with `surface` painted over it in a 64x64 box at (32,32), its corners 16 in size.
-    fn paint_rounded_over_blue(
+    /// A blue frame with `surface` painted over it in a 64x64 box at (32,32), with corners of
+    /// `corner` in size and at `opacity`.
+    fn paint_over_blue(
         renderer: &mut MetalRenderer,
         surface: CVPixelBuffer,
+        corner: f32,
+        opacity: f32,
     ) -> image::RgbaImage {
         let frame = size(DevicePixels::from(128), DevicePixels::from(128));
         let box_bounds = px_bounds(32.0, 32.0, 64.0, 64.0);
@@ -3059,23 +3068,26 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             order: 0,
             bounds: box_bounds,
             content_mask: ContentMask { bounds: box_bounds },
-            corner_radii: Corners::all(ScaledPixels(16.0)),
+            corner_radii: Corners::all(ScaledPixels(corner)),
+            opacity,
             image_buffer: surface,
         });
         scene.finish();
         renderer
             .render_scene_to_image(&scene, frame)
-            .expect("render the rounded surface")
+            .expect("render the surface over blue")
     }
 
     fn is_blue(pixel: &image::Rgba<u8>) -> bool {
         pixel.0[2] > 180 && pixel.0[0] < 80 && pixel.0[1] < 80
     }
 
-    #[test]
-    fn should_leave_the_corners_of_a_rounded_bgra_surface_to_what_lies_under_it() {
-        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
-        let mut renderer = MetalRenderer::new_headless(pool);
+    fn is_red(pixel: &image::Rgba<u8>) -> bool {
+        pixel.0[0] > 180 && pixel.0[1] < 80 && pixel.0[2] < 80
+    }
+
+    /// A 64x64 single-plane BGRA surface of solid red, as `render_scene_to_surface` makes one.
+    fn red_bgra_surface(renderer: &mut MetalRenderer) -> CVPixelBuffer {
         let red = Hsla {
             h: 0.0,
             s: 1.0,
@@ -3086,14 +3098,19 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         source.insert_primitive(solid_quad(px_bounds(0.0, 0.0, 64.0, 64.0), red));
         source.finish();
         let frame = size(DevicePixels::from(64), DevicePixels::from(64));
-        let surface = renderer
+        renderer
             .render_scene_to_surface(&source, frame, 1)
-            .expect("render the red surface");
+            .expect("render the red surface")
+    }
 
-        let rendered = paint_rounded_over_blue(&mut renderer, surface);
+    #[test]
+    fn should_leave_the_corners_of_a_rounded_bgra_surface_to_what_lies_under_it() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let surface = red_bgra_surface(&mut renderer);
 
-        let is_red =
-            |pixel: &image::Rgba<u8>| pixel.0[0] > 180 && pixel.0[1] < 80 && pixel.0[2] < 80;
+        let rendered = paint_over_blue(&mut renderer, surface, 16.0, 1.0);
+
         for (x, y) in [(33, 33), (94, 33), (33, 94), (94, 94)] {
             let corner = rendered.get_pixel(x, y);
             assert!(is_blue(corner), "the corner at {x},{y} shows {corner:?}");
@@ -3109,7 +3126,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
         let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let mut renderer = MetalRenderer::new_headless(pool);
 
-        let rendered = paint_rounded_over_blue(&mut renderer, light_gray_nv12_surface());
+        let rendered = paint_over_blue(&mut renderer, light_gray_nv12_surface(), 16.0, 1.0);
 
         let is_gray = |pixel: &image::Rgba<u8>| {
             let [r, g, b, _] = pixel.0;
@@ -3123,6 +3140,37 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             let inside = rendered.get_pixel(x, y);
             assert!(is_gray(inside), "the surface at {x},{y} shows {inside:?}");
         }
+    }
+
+    #[test]
+    fn should_let_what_lies_under_a_bgra_surface_show_through_by_its_opacity() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let surface = red_bgra_surface(&mut renderer);
+
+        let rendered = paint_over_blue(&mut renderer, surface, 0.0, 0.5);
+
+        // Half red over blue: both show, near half strength each.
+        let [r, _, b, _] = rendered.get_pixel(64, 64).0;
+        assert!(
+            (100..=160).contains(&r) && (100..=160).contains(&b),
+            "the half-opaque red surface over blue shows {r}, _, {b}"
+        );
+    }
+
+    #[test]
+    fn should_let_what_lies_under_a_yuv_surface_show_through_by_its_opacity() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+
+        let rendered = paint_over_blue(&mut renderer, light_gray_nv12_surface(), 0.0, 0.5);
+
+        // Half light gray over blue: blue leads, and the gray lifts red off blue's zero.
+        let [r, _, b, _] = rendered.get_pixel(64, 64).0;
+        assert!(
+            (60..=130).contains(&r) && b > r + 60,
+            "the half-opaque gray surface over blue shows {r}, _, {b}"
+        );
     }
 
     /// Regression smoke test for the YUV branch of `draw_surfaces` (the path the
@@ -3144,6 +3192,7 @@ fragment Out main_(float4 gl_FragCoord [[position]],
             bounds: box_bounds,
             content_mask: ContentMask { bounds: box_bounds },
             corner_radii: Corners::default(),
+            opacity: 1.0,
             image_buffer: yuv,
         });
         scene.finish();
