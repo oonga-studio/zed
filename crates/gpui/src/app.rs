@@ -1703,17 +1703,19 @@ impl App {
                 }
             } else {
                 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-                for window in self
-                    .windows
-                    .values()
-                    .filter_map(|window| {
-                        let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
-                    })
-                    .collect::<Vec<_>>()
-                {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                        .unwrap();
+                if cfg!(feature = "bench-support") || !matches!(self.mode, GpuiMode::Production) {
+                    for window in self
+                        .windows
+                        .values()
+                        .filter_map(|window| {
+                            let window = window.as_deref()?;
+                            window.invalidator.is_dirty().then_some(window.handle)
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                            .unwrap();
+                    }
                 }
 
                 if self.pending_effects.is_empty() {
@@ -3155,6 +3157,43 @@ mod test {
         cx.to_async().refresh();
 
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn production_mode_does_not_synchronously_draw_in_flush_effects(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+
+        let window = cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+
+        cx.run_until_parked();
+        let before = render_count.get();
+
+        // A production app compiled with `test-support` enabled must leave drawing to the
+        // platform vsync loop rather than synchronously drawing unpresented frames in flush_effects.
+        cx.update(|cx| {
+            cx.mode = super::GpuiMode::Production;
+            cx.refresh_windows();
+        });
+
+        assert_eq!(
+            render_count.get(),
+            before,
+            "production mode must not synchronously draw dirty windows inside flush_effects"
+        );
+        let dirty = cx.update(|cx| {
+            cx.windows
+                .get(window.window_id())
+                .and_then(|w| w.as_deref())
+                .is_some_and(|w| w.invalidator.is_dirty())
+        });
+        assert!(dirty, "window remains dirty for the next platform vsync");
+
+        cx.update(|cx| {
+            cx.mode = super::GpuiMode::test();
+        });
     }
 
     #[test]
