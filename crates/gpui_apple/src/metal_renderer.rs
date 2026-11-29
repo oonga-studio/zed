@@ -1,4 +1,5 @@
 use crate::metal_atlas::MetalAtlas;
+use crate::pipeline_cache::{PipelineArchive, ReadySlot, fnv1a64};
 use anyhow::{Context as _, Result};
 use block::ConcreteBlock;
 use cocoa::{
@@ -38,7 +39,7 @@ use parking_lot::Mutex;
 
 use std::{
     cell::Cell, cell::RefCell, collections::HashMap, ffi::c_void, mem, mem::MaybeUninit,
-    ops::Range, ptr, slice, sync::Arc,
+    ops::Range, ptr, slice, sync::Arc, sync::OnceLock,
 };
 
 // Exported to metal
@@ -139,17 +140,19 @@ pub struct MetalRenderer {
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
-    surfaces_pipeline_state: metal::RenderPipelineState,
+    surfaces_pipeline_state: Arc<ReadySlot<metal::RenderPipelineState>>,
     /// Pipeline for sampling a single-plane BGRA8 surface (the zero-copy
     /// live-thumbnail path), as opposed to the YUV biplanar `surfaces` pipeline.
-    surfaces_pipeline_state_bgra: metal::RenderPipelineState,
+    surfaces_pipeline_state_bgra: Arc<ReadySlot<metal::RenderPipelineState>>,
     /// Composites the captured-and-blurred backdrop back within a rounded rect (frosted-glass
     /// overlays). Samples the scratch backdrop texture; same premultiplied blend as path sprites.
-    backdrop_blur_pipeline_state: metal::RenderPipelineState,
+    backdrop_blur_pipeline_state: Arc<ReadySlot<metal::RenderPipelineState>>,
     /// Captures the drawable into the scene texture vertically flipped, before a scene-sampling shader
     /// pass reads it as `iChannel0` (the shader lib's Shadertoy y-flip expects a bottom-left origin, and
     /// a Metal blit can't invert). No blending — it overwrites the whole capture target.
-    scene_flip_pipeline_state: metal::RenderPipelineState,
+    scene_flip_pipeline_state: Arc<ReadySlot<metal::RenderPipelineState>>,
+    /// Persisted disk-backed `MTLBinaryArchive` shared by built-in and `ShaderPass` pipelines.
+    pipeline_archive: Option<Arc<PipelineArchive>>,
     /// The static fullscreen-quad vertex function paired with every runtime-compiled shader-pass
     /// fragment (each shader-pass pipeline mixes this vertex with the shader's own fragment). Located
     /// once at startup — Metal allows a pipeline's vertex + fragment to come from different libraries.
@@ -401,14 +404,9 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Self {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
-            .expect("error building metal library");
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .new_library_with_data(SHADERS_METALLIB)
-            .expect("error building metal library");
+        let library = load_builtin_shader_library(&device);
+        let pipeline_archive =
+            PipelineArchive::open_for_device(&device, builtin_shader_fingerprint());
 
         fn to_float2_bits(point: PointF) -> u64 {
             let mut output = point.y.to_bits() as u64;
@@ -445,118 +443,245 @@ impl MetalRenderer {
             },
         );
 
-        let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
-            &device,
-            &library,
-            "paths_rasterization",
-            "path_rasterization_vertex",
-            "path_rasterization_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            PATH_SAMPLE_COUNT,
-        );
-        let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
-            &device,
-            &library,
-            "path_sprites",
-            "path_sprite_vertex",
-            "path_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        let surfaces_pipeline_state_bgra = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces_bgra",
-            "surface_vertex",
-            "surface_fragment_bgra",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        // Premultiplied-alpha blend (source One, dest OneMinusSourceAlpha) — the same as path
-        // sprites, since the composite returns premultiplied `backdrop * mask`.
-        let backdrop_blur_pipeline_state = build_path_sprite_pipeline_state(
-            &device,
-            &library,
-            "backdrop_blur",
-            "backdrop_blur_vertex",
-            "backdrop_blur_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
-        // No blending: the flip pass overwrites the whole scene-capture texture with the drawable.
-        let scene_flip_pipeline_state = build_copy_pipeline_state(
-            &device,
-            &library,
-            "scene_flip",
-            "scene_flip_vertex",
-            "scene_flip_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-        );
+        // Compile the 7 Tier-1 frame-1 pipelines in parallel while initializing the command queue,
+        // sprite atlas, CoreVideo cache, and shader-pass sampler on the main thread.
+        let archive_ref = pipeline_archive.as_ref();
+        let (
+            paths_rasterization_pipeline_state,
+            path_sprites_pipeline_state,
+            shadows_pipeline_state,
+            quads_pipeline_state,
+            underlines_pipeline_state,
+            monochrome_sprites_pipeline_state,
+            polychrome_sprites_pipeline_state,
+            shader_pass_vertex_function,
+            shader_pass_sampler,
+            command_queue,
+            sprite_atlas,
+            core_video_texture_cache,
+        ) = std::thread::scope(|scope| {
+            let dev = &device;
+            let lib = &library;
+            let paths_handle = scope.spawn(move || {
+                let rast = build_path_rasterization_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "paths_rasterization",
+                    "path_rasterization_vertex",
+                    "path_rasterization_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                    PATH_SAMPLE_COUNT,
+                );
+                let sprites = build_path_sprite_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "path_sprites",
+                    "path_sprite_vertex",
+                    "path_sprite_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                );
+                (rast, sprites)
+            });
+            let quads_handle = scope.spawn(move || {
+                let shadows = build_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "shadows",
+                    "shadow_vertex",
+                    "shadow_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                );
+                let quads = build_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "quads",
+                    "quad_vertex",
+                    "quad_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                );
+                (shadows, quads)
+            });
+            let sprites_handle = scope.spawn(move || {
+                let underlines = build_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "underlines",
+                    "underline_vertex",
+                    "underline_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                );
+                let mono = build_pipeline_state(
+                    dev,
+                    lib,
+                    archive_ref,
+                    "monochrome_sprites",
+                    "monochrome_sprite_vertex",
+                    "monochrome_sprite_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                );
+                (underlines, mono)
+            });
 
-        // The static fullscreen-quad vertex shader-pass pipelines pair with each runtime-compiled MSL
-        // fragment. Located once; the per-shader fragment is compiled + cached lazily in `shader_pass_pipeline`.
-        let shader_pass_vertex_function = library
-            .get_function("shader_pass_vertex", None)
-            .expect("error locating shader_pass_vertex");
-        let shader_pass_sampler = {
-            let descriptor = metal::SamplerDescriptor::new();
-            descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
-            descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
-            descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
-            descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
-            device.new_sampler(&descriptor)
-        };
+            let polychrome = build_pipeline_state(
+                dev,
+                lib,
+                archive_ref,
+                "polychrome_sprites",
+                "polychrome_sprite_vertex",
+                "polychrome_sprite_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+            );
+            // The static fullscreen-quad vertex shader-pass pipelines pair with each runtime-compiled
+            // MSL fragment. Located once; per-shader fragment compiled + cached in `shader_pass_pipeline`.
+            let shader_pass_vertex_function = lib
+                .get_function("shader_pass_vertex", None)
+                .expect("error locating shader_pass_vertex");
+            let shader_pass_sampler = {
+                let descriptor = metal::SamplerDescriptor::new();
+                descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
+                descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
+                descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
+                descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
+                dev.new_sampler(&descriptor)
+            };
+            let command_queue = dev.new_command_queue();
+            let sprite_atlas = Arc::new(MetalAtlas::new(dev.clone(), is_apple_gpu));
+            let core_video_texture_cache =
+                CVMetalTextureCache::new(Some(&texture_cache_attributes()), dev.clone(), None)
+                    .unwrap();
 
-        let command_queue = device.new_command_queue();
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
-        let core_video_texture_cache =
-            CVMetalTextureCache::new(Some(&texture_cache_attributes()), device.clone(), None)
-                .unwrap();
+            let (paths_rast, path_sprites) = paths_handle.join().expect("paths pipeline worker");
+            let (shadows, quads) = quads_handle.join().expect("quads pipeline worker");
+            let (underlines, mono) = sprites_handle.join().expect("sprites pipeline worker");
+            (
+                paths_rast,
+                path_sprites,
+                shadows,
+                quads,
+                underlines,
+                mono,
+                polychrome,
+                shader_pass_vertex_function,
+                shader_pass_sampler,
+                command_queue,
+                sprite_atlas,
+                core_video_texture_cache,
+            )
+        });
+
+        // Tier-2 eager background warm-up for non-frame-1 pipelines (`surfaces_bgra`,
+        // `backdrop_blur`, `surfaces`, `scene_flip`): compiled immediately off the main thread
+        // (with a synchronous wait fallback if drawn early), then flushes any newly cached
+        // binaries to disk atomically.
+        let surfaces_pipeline_state = ReadySlot::new();
+        let surfaces_pipeline_state_bgra = ReadySlot::new();
+        let backdrop_blur_pipeline_state = ReadySlot::new();
+        let scene_flip_pipeline_state = ReadySlot::new();
+        {
+            let bg_device = device.clone();
+            let bg_library = library.clone();
+            let bg_archive = pipeline_archive.clone();
+            let bg_surfaces_bgra = Arc::clone(&surfaces_pipeline_state_bgra);
+            let bg_backdrop_blur = Arc::clone(&backdrop_blur_pipeline_state);
+            let bg_surfaces = Arc::clone(&surfaces_pipeline_state);
+            let bg_scene_flip = Arc::clone(&scene_flip_pipeline_state);
+            let spawn_tier2 = move || {
+                let archive = bg_archive.as_ref();
+                bg_surfaces_bgra.set(build_pipeline_state(
+                    &bg_device,
+                    &bg_library,
+                    archive,
+                    "surfaces_bgra",
+                    "surface_vertex",
+                    "surface_fragment_bgra",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                // Premultiplied-alpha blend (source One, dest OneMinusSourceAlpha) — the same as
+                // path sprites, since the composite returns premultiplied `backdrop * mask`.
+                bg_backdrop_blur.set(build_path_sprite_pipeline_state(
+                    &bg_device,
+                    &bg_library,
+                    archive,
+                    "backdrop_blur",
+                    "backdrop_blur_vertex",
+                    "backdrop_blur_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                bg_surfaces.set(build_pipeline_state(
+                    &bg_device,
+                    &bg_library,
+                    archive,
+                    "surfaces",
+                    "surface_vertex",
+                    "surface_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                // No blending: the flip pass overwrites the whole scene-capture texture.
+                bg_scene_flip.set(build_copy_pipeline_state(
+                    &bg_device,
+                    &bg_library,
+                    archive,
+                    "scene_flip",
+                    "scene_flip_vertex",
+                    "scene_flip_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                if let Some(archive) = bg_archive.as_ref() {
+                    if let Err(err) = archive.flush_now() {
+                        log::warn!("failed to flush Metal pipeline binary archive: {err}");
+                    }
+                }
+            };
+            if std::thread::Builder::new()
+                .name("gpui-metal-tier2-pipelines".to_string())
+                .spawn(spawn_tier2)
+                .is_err()
+            {
+                // Graceful fallback if OS refuses thread creation: populate synchronously.
+                let archive = pipeline_archive.as_ref();
+                surfaces_pipeline_state_bgra.set(build_pipeline_state(
+                    &device,
+                    &library,
+                    archive,
+                    "surfaces_bgra",
+                    "surface_vertex",
+                    "surface_fragment_bgra",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                backdrop_blur_pipeline_state.set(build_path_sprite_pipeline_state(
+                    &device,
+                    &library,
+                    archive,
+                    "backdrop_blur",
+                    "backdrop_blur_vertex",
+                    "backdrop_blur_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                surfaces_pipeline_state.set(build_pipeline_state(
+                    &device,
+                    &library,
+                    archive,
+                    "surfaces",
+                    "surface_vertex",
+                    "surface_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+                scene_flip_pipeline_state.set(build_copy_pipeline_state(
+                    &device,
+                    &library,
+                    archive,
+                    "scene_flip",
+                    "scene_flip_vertex",
+                    "scene_flip_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                ));
+            }
+        }
 
         Self {
             device,
@@ -577,6 +702,7 @@ impl MetalRenderer {
             surfaces_pipeline_state_bgra,
             backdrop_blur_pipeline_state,
             scene_flip_pipeline_state,
+            pipeline_archive,
             shader_pass_vertex_function,
             shader_pass_sampler,
             shader_pass_pipelines: RefCell::new(HashMap::new()),
@@ -1078,7 +1204,8 @@ impl MetalRenderer {
                                 viewport_size,
                                 None,
                             );
-                            flip_encoder.set_render_pipeline_state(&self.scene_flip_pipeline_state);
+                            flip_encoder
+                                .set_render_pipeline_state(self.scene_flip_pipeline_state.get());
                             flip_encoder.set_vertex_buffer(0, Some(&self.unit_vertices), 0);
                             flip_encoder.set_fragment_texture(0, Some(texture));
                             flip_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
@@ -1234,7 +1361,7 @@ impl MetalRenderer {
             return;
         };
 
-        command_encoder.set_render_pipeline_state(&self.backdrop_blur_pipeline_state);
+        command_encoder.set_render_pipeline_state(self.backdrop_blur_pipeline_state.get());
         command_encoder.set_vertex_buffer(
             BackdropBlurInputIndex::Vertices as u64,
             Some(&self.unit_vertices),
@@ -1320,7 +1447,18 @@ impl MetalRenderer {
             .set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
         color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
 
-        let pipeline = match self.device.new_render_pipeline_state(&descriptor) {
+        let pipeline = match self.pipeline_archive.as_ref() {
+            Some(archive) => {
+                let cache_key = format!(
+                    "shader_pass:{:016x}:{}",
+                    fnv1a64(pass.msl.as_bytes()),
+                    pass.fragment_entry
+                );
+                archive.create_render_pipeline(&self.device, &descriptor, &cache_key, true)
+            }
+            None => self.device.new_render_pipeline_state(&descriptor),
+        };
+        let pipeline = match pipeline {
             Ok(pipeline) => pipeline,
             Err(err) => {
                 log::error!(
@@ -1703,12 +1841,12 @@ impl MetalRenderer {
             });
             if let Some(kept) = kept {
                 // A capture's buffer, sampled through the texture the capture wrote through.
-                command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state_bgra);
+                command_encoder.set_render_pipeline_state(self.surfaces_pipeline_state_bgra.get());
                 command_encoder
                     .set_fragment_texture(SurfaceInputIndex::YTexture as u64, Some(kept.texture()));
             } else if pixel_format == kCVPixelFormatType_32BGRA {
                 // Any other single-plane BGRA8 surface: sample it directly.
-                command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state_bgra);
+                command_encoder.set_render_pipeline_state(self.surfaces_pipeline_state_bgra.get());
                 let bgra_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
@@ -1729,7 +1867,7 @@ impl MetalRenderer {
                 // YUV 4:2:0 biplanar surface (e.g. a decoded video frame):
                 // convert to RGB in the fragment shader from its two planes.
                 assert_eq!(pixel_format, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-                command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
+                command_encoder.set_render_pipeline_state(self.surfaces_pipeline_state.get());
                 let y_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
@@ -1881,9 +2019,58 @@ fn bgra_render_target_attributes() -> CFDictionary<CFString, CFType> {
     CFDictionary::from_CFType_pairs(&[(usage_key, usage_value.into_CFType())])
 }
 
+fn builtin_shader_fingerprint() -> u64 {
+    #[cfg(feature = "runtime_shaders")]
+    {
+        fnv1a64(SHADERS_SOURCE_FILE.as_bytes())
+    }
+    #[cfg(not(feature = "runtime_shaders"))]
+    {
+        fnv1a64(SHADERS_METALLIB)
+    }
+}
+
+/// Compile or load GPUI's built-in Metal shader library once per device registry ID so additional
+/// windows or offscreen capture renderers reuse the compiled `MTLLibrary` immediately.
+fn load_builtin_shader_library(device: &metal::DeviceRef) -> metal::Library {
+    static CACHE: OnceLock<Mutex<HashMap<u64, metal::Library>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let id = device.registry_id();
+    if let Some(lib) = cache.lock().get(&id) {
+        return lib.clone();
+    }
+    #[cfg(feature = "runtime_shaders")]
+    let library = device
+        .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
+        .expect("error building metal library");
+    #[cfg(not(feature = "runtime_shaders"))]
+    let library = device
+        .new_library_with_data(SHADERS_METALLIB)
+        .expect("error building metal library");
+    cache.lock().insert(id, library.clone());
+    library
+}
+
+fn create_builtin_pipeline(
+    device: &metal::DeviceRef,
+    archive: Option<&Arc<PipelineArchive>>,
+    descriptor: &metal::RenderPipelineDescriptorRef,
+    label: &str,
+) -> metal::RenderPipelineState {
+    match archive {
+        Some(archive) => archive
+            .create_render_pipeline(device, descriptor, label, false)
+            .expect("could not create render pipeline state"),
+        None => device
+            .new_render_pipeline_state(descriptor)
+            .expect("could not create render pipeline state"),
+    }
+}
+
 fn build_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
+    archive: Option<&Arc<PipelineArchive>>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
@@ -1910,9 +2097,7 @@ fn build_pipeline_state(
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
 
-    device
-        .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+    create_builtin_pipeline(device, archive, &descriptor, label)
 }
 
 /// A render pipeline with blending DISABLED — the fragment's returned colour is written straight to
@@ -1921,6 +2106,7 @@ fn build_pipeline_state(
 fn build_copy_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
+    archive: Option<&Arc<PipelineArchive>>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
@@ -1941,14 +2127,13 @@ fn build_copy_pipeline_state(
     color_attachment.set_pixel_format(pixel_format);
     color_attachment.set_blending_enabled(false);
 
-    device
-        .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+    create_builtin_pipeline(device, archive, &descriptor, label)
 }
 
 fn build_path_sprite_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
+    archive: Option<&Arc<PipelineArchive>>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
@@ -1975,14 +2160,13 @@ fn build_path_sprite_pipeline_state(
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
 
-    device
-        .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+    create_builtin_pipeline(device, archive, &descriptor, label)
 }
 
 fn build_path_rasterization_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
+    archive: Option<&Arc<PipelineArchive>>,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
@@ -2014,9 +2198,7 @@ fn build_path_rasterization_pipeline_state(
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
 
-    device
-        .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+    create_builtin_pipeline(device, archive, &descriptor, label)
 }
 
 #[derive(Clone)]
