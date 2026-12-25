@@ -999,6 +999,25 @@ impl PlatformWindow for WindowsWindow {
             .render_to_image(scene, self.state.background_appearance.get())
     }
 
+    fn render_scene_to_surface(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> anyhow::Result<gpui::CapturedSurface> {
+        self.state
+            .renderer
+            .borrow_mut()
+            .render_scene_to_surface(scene, size, capture)
+    }
+
+    fn release_surface_capture(&self, capture: u64) {
+        self.state
+            .renderer
+            .borrow_mut()
+            .release_surface_capture(capture);
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
     }

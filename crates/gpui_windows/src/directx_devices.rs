@@ -112,8 +112,15 @@ fn get_adapter(
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
 )> {
+    let mut last_err = None;
     for adapter_index in 0.. {
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+        let adapter: IDXGIAdapter1 = match unsafe { dxgi_factory.EnumAdapters(adapter_index) } {
+            Ok(a) => a.cast()?,
+            Err(err) => {
+                last_err = Some(err.into());
+                break;
+            }
+        };
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
@@ -136,7 +143,23 @@ fn get_adapter(
         }
     }
 
-    unreachable!()
+    // Fall back to the Microsoft WARP software adapter so headless Windows environments and
+    // GPU-less VMs can still run Direct3D 11 rendering and offscreen capture (`render_to_image`).
+    if let Ok(warp_adapter) = unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() } {
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL::default();
+        if let Ok(device) = get_device(
+            &warp_adapter,
+            Some(&mut context),
+            Some(&mut feature_level),
+            debug_layer_available,
+        ) {
+            log::info!("Using Direct3D 11 WARP software adapter fallback.");
+            return Ok((warp_adapter, device, context.unwrap(), feature_level));
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No compatible Direct3D 11 adapter found")))
 }
 
 #[inline]

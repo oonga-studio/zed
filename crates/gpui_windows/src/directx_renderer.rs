@@ -4,19 +4,20 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use collections::HashMap;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
-            Direct3D::*,
+            Direct3D::{Fxc::*, *},
             Direct3D11::*,
             DirectComposition::*,
             DirectWrite::*,
             Dxgi::{Common::*, *},
         },
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, Interface, PCSTR},
 };
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
@@ -43,6 +44,10 @@ pub(crate) struct DirectXRenderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    effect_pipelines: DirectXEffectPipelines,
+    effect_scratch: EffectScratch,
+    shader_pass_cache: HashMap<u64, Option<ID3D11PixelShader>>,
+    captured_surfaces: HashMap<u64, CapturedSurfaceTexture>,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
 
@@ -97,8 +102,85 @@ struct DirectXRenderPipelines {
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
+    effect_params_buffer: Option<ID3D11Buffer>,
+    shader_pass_uniform_buffer: Option<ID3D11Buffer>,
+    shader_pass_uniform_capacity: usize,
     sampler: Option<ID3D11SamplerState>,
+    clamp_sampler: Option<ID3D11SamplerState>,
+    default_rasterizer_state: ID3D11RasterizerState,
+    scissor_rasterizer_state: ID3D11RasterizerState,
+    dummy_channel_srv: Option<ID3D11ShaderResourceView>,
 }
+
+struct DirectXEffectPipelines {
+    backdrop_blur_vs: ID3D11VertexShader,
+    backdrop_blur_ps: ID3D11PixelShader,
+    captured_surface_vs: ID3D11VertexShader,
+    captured_surface_ps: ID3D11PixelShader,
+    scene_flip_vs: ID3D11VertexShader,
+    scene_flip_ps: ID3D11PixelShader,
+    shader_pass_vs: ID3D11VertexShader,
+    premultiplied_blend: ID3D11BlendState,
+    opaque_copy_blend: ID3D11BlendState,
+}
+
+#[derive(Default)]
+struct EffectScratch {
+    backdrop_copy: Option<(u32, u32, ID3D11Texture2D, Option<ID3D11ShaderResourceView>)>,
+    scene_flip: Option<(
+        u32,
+        u32,
+        ID3D11Texture2D,
+        Option<ID3D11RenderTargetView>,
+        Option<ID3D11ShaderResourceView>,
+    )>,
+    capture_paths: Option<CapturePathIntermediate>,
+}
+
+struct CapturePathIntermediate {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    srv: Option<ID3D11ShaderResourceView>,
+    msaa_texture: ID3D11Texture2D,
+    msaa_view: Option<ID3D11RenderTargetView>,
+}
+
+struct CapturedSurfaceTexture {
+    texture: ID3D11Texture2D,
+    rtv: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone)]
+struct RenderTargetContext {
+    render_target: ID3D11Texture2D,
+    render_target_view: Option<ID3D11RenderTargetView>,
+    path_intermediate_texture: ID3D11Texture2D,
+    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
+    path_intermediate_msaa_texture: ID3D11Texture2D,
+    path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
+    viewport: D3D11_VIEWPORT,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct EffectParams {
+    bounds_origin: [f32; 2],
+    bounds_size: [f32; 2],
+    mask_origin: [f32; 2],
+    mask_size: [f32; 2],
+    corner_radii: [f32; 4],
+    viewport_size: [f32; 2],
+    param0: f32,
+    param1: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<EffectParams>() == 64);
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
 
@@ -170,6 +252,8 @@ impl DirectXRenderer {
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        let effect_pipelines = DirectXEffectPipelines::new(&devices.device)
+            .context("Creating DirectX effect pipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -189,6 +273,10 @@ impl DirectXRenderer {
             resources: Some(resources),
             globals,
             pipelines,
+            effect_pipelines,
+            effect_scratch: EffectScratch::default(),
+            shader_pass_cache: HashMap::default(),
+            captured_surfaces: HashMap::default(),
             direct_composition,
             font_info: Self::get_font_info(),
             width: 1,
@@ -201,8 +289,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
+    fn pre_draw(&self, target: &RenderTargetContext, clear_color: &[f32; 4]) -> Result<()> {
         let device_context = &self
             .devices
             .as_ref()
@@ -213,7 +300,7 @@ impl DirectXRenderer {
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
                 gamma_ratios: self.font_info.gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
+                viewport_size: [target.viewport.Width, target.viewport.Height],
                 grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                 is_bgr: self.font_info.is_bgr as u32,
@@ -222,21 +309,26 @@ impl DirectXRenderer {
         )?;
         unsafe {
             device_context.ClearRenderTargetView(
-                resources
+                target
                     .render_target_view
                     .as_ref()
                     .context("missing render target view")?,
                 clear_color,
             );
             device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+                .OMSetRenderTargets(Some(slice::from_ref(&target.render_target_view)), None);
+            device_context.RSSetViewports(Some(slice::from_ref(&target.viewport)));
+            device_context.RSSetState(&self.globals.default_rasterizer_state);
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
                 .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
             device_context
+                .VSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.effect_params_buffer)));
+            device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.effect_params_buffer)));
         }
         Ok(())
     }
@@ -271,6 +363,9 @@ impl DirectXRenderer {
                     .log_err();
             }
 
+            self.effect_scratch = EffectScratch::default();
+            self.shader_pass_cache.clear();
+            self.captured_surfaces.clear();
             self.resources.take();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
@@ -300,6 +395,8 @@ impl DirectXRenderer {
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
+        let effect_pipelines = DirectXEffectPipelines::new(&devices.device)
+            .context("Creating DirectXEffectPipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -322,6 +419,7 @@ impl DirectXRenderer {
         self.resources = Some(resources);
         self.globals = globals;
         self.pipelines = pipelines;
+        self.effect_pipelines = effect_pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
@@ -341,20 +439,50 @@ impl DirectXRenderer {
         self.present()
     }
 
+    fn window_target_context(&self) -> Result<RenderTargetContext> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let render_target = resources
+            .render_target
+            .clone()
+            .context("render target missing")?;
+        Ok(RenderTargetContext {
+            render_target,
+            render_target_view: resources.render_target_view.clone(),
+            path_intermediate_texture: resources.path_intermediate_texture.clone(),
+            path_intermediate_srv: resources.path_intermediate_srv.clone(),
+            path_intermediate_msaa_texture: resources.path_intermediate_msaa_texture.clone(),
+            path_intermediate_msaa_view: resources.path_intermediate_msaa_view.clone(),
+            viewport: resources.viewport,
+            width: self.width,
+            height: self.height,
+        })
+    }
+
     /// Clear the render target for `background_appearance` and encode every
     /// primitive batch of `scene` into it, without presenting. Shared by
-    /// [`draw`](Self::draw) (which then presents) and
-    /// [`render_to_image`](Self::render_to_image) (which reads the target back
-    /// instead), so the two cannot drift.
+    /// [`draw`](Self::draw), [`render_to_image`](Self::render_to_image), and
+    /// [`render_scene_to_surface`](Self::render_scene_to_surface), so all three
+    /// paths stay in exact parity.
     fn render(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        self.pre_draw(&match background_appearance {
+        let target = self.window_target_context()?;
+        let clear = match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
-        })?;
+        };
+        self.render_into_target(scene, &target, &clear)
+    }
+
+    fn render_into_target(
+        &mut self,
+        scene: &Scene,
+        target: &RenderTargetContext,
+        clear_color: &[f32; 4],
+    ) -> Result<()> {
+        self.pre_draw(target, clear_color)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -368,14 +496,14 @@ impl DirectXRenderer {
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                // Backdrop blur is implemented on the Metal backend only; elsewhere the overlay
-                // simply isn't frosted (its translucent scrim still draws normally).
-                PrimitiveBatch::BackdropBlurs(_) => Ok(()),
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    self.draw_backdrop_blurs(&scene.backdrop_blurs[range], target)
+                }
                 PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                 PrimitiveBatch::Paths(range) => {
                     let paths = &scene.paths[range];
-                    self.draw_paths_to_intermediate(paths)?;
-                    self.draw_paths_from_intermediate(paths)
+                    self.draw_paths_to_intermediate(paths, target)?;
+                    self.draw_paths_from_intermediate(paths, target)
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -387,9 +515,12 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Shader passes are macOS-only today (#53); this backend implements them under #56.
-                PrimitiveBatch::ShaderPasses(_) => Ok(()),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(&scene.surfaces[range], target)
+                }
+                PrimitiveBatch::ShaderPasses(range) => {
+                    self.draw_shader_passes(&scene.shader_passes[range], target)
+                }
             }
             .with_context(|| {
                 format!(
@@ -407,6 +538,118 @@ impl DirectXRenderer {
             })?;
         }
         Ok(())
+    }
+
+    /// Render `scene` into an off-tree GPU texture owned by `capture`, keeping pixels on the GPU
+    /// so later `PrimitiveBatch::Surfaces` batches can composite live tile miniatures.
+    pub(crate) fn render_scene_to_surface(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> Result<gpui::CapturedSurface> {
+        anyhow::ensure!(
+            !self.skip_draws,
+            "render_scene_to_surface unavailable while recovering from a lost device"
+        );
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "Invalid size for render_scene_to_surface: {:?}",
+            size
+        );
+        let width = (size.width.0 as u32).min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+        let height = (size.height.0 as u32).min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+
+        let device = self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .device
+            .clone();
+
+        let needs_new = self
+            .captured_surfaces
+            .get(&capture)
+            .is_none_or(|kept| kept.width != width || kept.height != height);
+        if needs_new {
+            let (texture, rtv, srv) = create_render_target_srv_texture(&device, width, height)?;
+            self.captured_surfaces.insert(
+                capture,
+                CapturedSurfaceTexture {
+                    texture,
+                    rtv,
+                    srv,
+                    width,
+                    height,
+                },
+            );
+        }
+
+        let path_needs_new = self
+            .effect_scratch
+            .capture_paths
+            .as_ref()
+            .is_none_or(|p| p.width != width || p.height != height);
+        if path_needs_new {
+            let (texture, srv) = create_path_intermediate_texture(&device, width, height)?;
+            let (msaa_texture, msaa_view) =
+                create_path_intermediate_msaa_texture_and_view(&device, width, height)?;
+            self.effect_scratch.capture_paths = Some(CapturePathIntermediate {
+                width,
+                height,
+                texture,
+                srv,
+                msaa_texture,
+                msaa_view,
+            });
+        }
+
+        let captured = &self.captured_surfaces[&capture];
+        let paths = self.effect_scratch.capture_paths.as_ref().unwrap();
+        let target = RenderTargetContext {
+            render_target: captured.texture.clone(),
+            render_target_view: captured.rtv.clone(),
+            path_intermediate_texture: paths.texture.clone(),
+            path_intermediate_srv: paths.srv.clone(),
+            path_intermediate_msaa_texture: paths.msaa_texture.clone(),
+            path_intermediate_msaa_view: paths.msaa_view.clone(),
+            viewport: D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            },
+            width,
+            height,
+        };
+
+        let result = self.render_into_target(scene, &target, &[0.0; 4]);
+
+        // Unbind the captured texture as render target before returning so the main pass can bind
+        // its SRV cleanly without D3D11 RTV/SRV hazard warnings.
+        if let (Some(devices), Some(resources)) = (&self.devices, &self.resources) {
+            unsafe {
+                devices
+                    .device_context
+                    .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+                devices
+                    .device_context
+                    .RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            }
+        }
+        result?;
+
+        Ok(gpui::CapturedSurface {
+            id: capture,
+            width,
+            height,
+        })
+    }
+
+    pub(crate) fn release_surface_capture(&mut self, capture: u64) {
+        self.captured_surfaces.remove(&capture);
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -617,22 +860,25 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
+    fn draw_paths_to_intermediate(
+        &mut self,
+        paths: &[Path<ScaledPixels>],
+        target: &RenderTargetContext,
+    ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
 
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         // Clear intermediate MSAA texture
         unsafe {
             devices.device_context.ClearRenderTargetView(
-                resources.path_intermediate_msaa_view.as_ref().unwrap(),
+                target.path_intermediate_msaa_view.as_ref().unwrap(),
                 &[0.0; 4],
             );
             // Set intermediate MSAA texture as render target
             devices.device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.path_intermediate_msaa_view)),
+                Some(slice::from_ref(&target.path_intermediate_msaa_view)),
                 None,
             );
         }
@@ -665,22 +911,26 @@ impl DirectXRenderer {
         // Resolve MSAA to non-MSAA intermediate texture
         unsafe {
             devices.device_context.ResolveSubresource(
-                &resources.path_intermediate_texture,
+                &target.path_intermediate_texture,
                 0,
-                &resources.path_intermediate_msaa_texture,
+                &target.path_intermediate_msaa_texture,
                 0,
                 RENDER_TARGET_FORMAT,
             );
-            // Restore main render target
+            // Restore active render target
             devices
                 .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+                .OMSetRenderTargets(Some(slice::from_ref(&target.render_target_view)), None);
         }
 
         Ok(())
     }
 
-    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
+    fn draw_paths_from_intermediate(
+        &mut self,
+        paths: &[Path<ScaledPixels>],
+        target: &RenderTargetContext,
+    ) -> Result<()> {
         let Some(first_path) = paths.first() else {
             return Ok(());
         };
@@ -708,7 +958,6 @@ impl DirectXRenderer {
         };
 
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         self.pipelines.path_sprite_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
@@ -718,7 +967,7 @@ impl DirectXRenderer {
         // Draw the sprites with the path texture
         self.pipelines.path_sprite_pipeline.draw_with_texture(
             &devices.device_context,
-            slice::from_ref(&resources.path_intermediate_srv),
+            slice::from_ref(&target.path_intermediate_srv),
             slice::from_ref(&self.globals.sampler),
             sprites.len() as u32,
         )
@@ -812,9 +1061,356 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
+    fn ensure_backdrop_copy(
+        &mut self,
+        target: &RenderTargetContext,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let width = target.width.max(1);
+        let height = target.height.max(1);
+        let needs_new = self
+            .effect_scratch
+            .backdrop_copy
+            .as_ref()
+            .is_none_or(|(w, h, _, _)| *w != width || *h != height);
+        if needs_new {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            let (tex, srv) = create_srv_texture(device, width, height)?;
+            self.effect_scratch.backdrop_copy = Some((width, height, tex, srv));
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (_, _, ref copy_tex, ref copy_srv) =
+            *self.effect_scratch.backdrop_copy.as_ref().unwrap();
+        unsafe {
+            devices
+                .device_context
+                .CopyResource(copy_tex, &target.render_target);
+        }
+        Ok(copy_srv.clone())
+    }
+
+    fn capture_flipped_scene(
+        &mut self,
+        target: &RenderTargetContext,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let copy_srv = self.ensure_backdrop_copy(target)?;
+        let width = target.width.max(1);
+        let height = target.height.max(1);
+        let needs_new = self
+            .effect_scratch
+            .scene_flip
+            .as_ref()
+            .is_none_or(|(w, h, _, _, _)| *w != width || *h != height);
+        if needs_new {
+            let device = &self.devices.as_ref().context("devices missing")?.device;
+            let (tex, rtv, srv) = create_render_target_srv_texture(device, width, height)?;
+            self.effect_scratch.scene_flip = Some((width, height, tex, rtv, srv));
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (_, _, _, ref flip_rtv, ref flip_srv) =
+            *self.effect_scratch.scene_flip.as_ref().unwrap();
+        unsafe {
+            let ctx = &devices.device_context;
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+            ctx.PSSetShaderResources(0, Some(&empty_srvs));
+            ctx.OMSetRenderTargets(Some(slice::from_ref(flip_rtv)), None);
+            ctx.RSSetViewports(Some(slice::from_ref(&target.viewport)));
+            ctx.RSSetState(&self.globals.default_rasterizer_state);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.effect_pipelines.scene_flip_vs, None);
+            ctx.PSSetShader(&self.effect_pipelines.scene_flip_ps, None);
+            ctx.OMSetBlendState(&self.effect_pipelines.opaque_copy_blend, None, 0xFFFFFFFF);
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&copy_srv)));
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.clamp_sampler)));
+            ctx.Draw(4, 0);
+            ctx.PSSetShaderResources(0, Some(&empty_srvs));
+            ctx.OMSetRenderTargets(Some(slice::from_ref(&target.render_target_view)), None);
+        }
+        Ok(flip_srv.clone())
+    }
+
+    fn draw_backdrop_blurs(
+        &mut self,
+        blurs: &[BackdropBlur],
+        target: &RenderTargetContext,
+    ) -> Result<()> {
+        if blurs.is_empty() {
+            return Ok(());
+        }
+        let backdrop_srv = self.ensure_backdrop_copy(target)?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let ctx = &devices.device_context;
+        let effect_buf = self
+            .globals
+            .effect_params_buffer
+            .as_ref()
+            .context("effect params buffer missing")?;
+
+        unsafe {
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.effect_pipelines.backdrop_blur_vs, None);
+            ctx.PSSetShader(&self.effect_pipelines.backdrop_blur_ps, None);
+            ctx.OMSetBlendState(&self.effect_pipelines.premultiplied_blend, None, 0xFFFFFFFF);
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&backdrop_srv)));
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.clamp_sampler)));
+        }
+
+        for blur in blurs {
+            let params = EffectParams {
+                bounds_origin: [blur.bounds.origin.x.0, blur.bounds.origin.y.0],
+                bounds_size: [blur.bounds.size.width.0, blur.bounds.size.height.0],
+                mask_origin: [
+                    blur.content_mask.bounds.origin.x.0,
+                    blur.content_mask.bounds.origin.y.0,
+                ],
+                mask_size: [
+                    blur.content_mask.bounds.size.width.0,
+                    blur.content_mask.bounds.size.height.0,
+                ],
+                corner_radii: [
+                    blur.corner_radii.top_left.0,
+                    blur.corner_radii.top_right.0,
+                    blur.corner_radii.bottom_right.0,
+                    blur.corner_radii.bottom_left.0,
+                ],
+                viewport_size: [target.width as f32, target.height as f32],
+                param0: blur.blur_radius.0,
+                param1: 0.0,
+            };
+            update_buffer(ctx, effect_buf, &[params])?;
+            unsafe {
+                ctx.Draw(4, 0);
+            }
+        }
+
+        unsafe {
+            let empty_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            ctx.PSSetShaderResources(0, Some(&empty_srv));
+        }
+        Ok(())
+    }
+
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[PaintSurface],
+        target: &RenderTargetContext,
+    ) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let ctx = &devices.device_context;
+        let effect_buf = self
+            .globals
+            .effect_params_buffer
+            .as_ref()
+            .context("effect params buffer missing")?;
+
+        unsafe {
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.effect_pipelines.captured_surface_vs, None);
+            ctx.PSSetShader(&self.effect_pipelines.captured_surface_ps, None);
+            ctx.OMSetBlendState(&self.effect_pipelines.premultiplied_blend, None, 0xFFFFFFFF);
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.clamp_sampler)));
+        }
+
+        for surface in surfaces {
+            let Some(captured) = self.captured_surfaces.get(&surface.captured.id) else {
+                continue;
+            };
+            let params = EffectParams {
+                bounds_origin: [surface.bounds.origin.x.0, surface.bounds.origin.y.0],
+                bounds_size: [surface.bounds.size.width.0, surface.bounds.size.height.0],
+                mask_origin: [
+                    surface.content_mask.bounds.origin.x.0,
+                    surface.content_mask.bounds.origin.y.0,
+                ],
+                mask_size: [
+                    surface.content_mask.bounds.size.width.0,
+                    surface.content_mask.bounds.size.height.0,
+                ],
+                corner_radii: [
+                    surface.corner_radii.top_left.0,
+                    surface.corner_radii.top_right.0,
+                    surface.corner_radii.bottom_right.0,
+                    surface.corner_radii.bottom_left.0,
+                ],
+                viewport_size: [target.width as f32, target.height as f32],
+                param0: surface.opacity,
+                param1: 0.0,
+            };
+            update_buffer(ctx, effect_buf, &[params])?;
+            unsafe {
+                ctx.PSSetShaderResources(0, Some(slice::from_ref(&captured.srv)));
+                ctx.Draw(4, 0);
+            }
+        }
+
+        unsafe {
+            let empty_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            ctx.PSSetShaderResources(0, Some(&empty_srv));
+        }
+        Ok(())
+    }
+
+    fn compile_or_get_shader_pass(&mut self, pass: &ShaderPass) -> Option<ID3D11PixelShader> {
+        if let Some(cached) = self.shader_pass_cache.get(&pass.shader_id) {
+            return cached.clone();
+        }
+        let device = self.devices.as_ref()?.device.clone();
+        let compiled =
+            compile_hlsl_pixel_shader(&device, pass.msl.as_ref(), pass.fragment_entry.as_ref());
+        match compiled {
+            Ok(ps) => {
+                self.shader_pass_cache
+                    .insert(pass.shader_id, Some(ps.clone()));
+                Some(ps)
+            }
+            Err(err) => {
+                log::error!(
+                    "DX11 shader pass {} failed to compile HLSL (entry `{}`): {err:#}",
+                    pass.shader_id,
+                    pass.fragment_entry
+                );
+                self.shader_pass_cache.insert(pass.shader_id, None);
+                None
+            }
+        }
+    }
+
+    fn upload_shader_pass_uniforms(&mut self, bytes: &[u8]) -> Result<()> {
+        let padded_len = bytes.len().max(16).next_multiple_of(16);
+        let devices = self.devices.as_ref().context("devices missing")?;
+        if padded_len > self.globals.shader_pass_uniform_capacity
+            || self.globals.shader_pass_uniform_buffer.is_none()
+        {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: padded_len as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut buffer = None;
+            unsafe { devices.device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
+            self.globals.shader_pass_uniform_buffer = buffer;
+            self.globals.shader_pass_uniform_capacity = padded_len;
+        }
+        let buf = self
+            .globals
+            .shader_pass_uniform_buffer
+            .as_ref()
+            .context("shader pass uniform buffer missing")?;
+        unsafe {
+            let mut mapped = std::mem::zeroed();
+            devices
+                .device_context
+                .Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::write_bytes(mapped.pData as *mut u8, 0, padded_len);
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData as *mut u8, bytes.len());
+            }
+            devices.device_context.Unmap(buf, 0);
+        }
+        Ok(())
+    }
+
+    fn draw_shader_passes(
+        &mut self,
+        passes: &[ShaderPass],
+        target: &RenderTargetContext,
+    ) -> Result<()> {
+        if passes.is_empty() {
+            return Ok(());
+        }
+
+        let mut scissored = false;
+        for sp in passes {
+            let Some(ps) = self.compile_or_get_shader_pass(sp) else {
+                continue;
+            };
+
+            let mask = sp.content_mask.bounds;
+            let x0 = (mask.origin.x.0.floor().max(0.0) as i32).min(target.width as i32);
+            let y0 = (mask.origin.y.0.floor().max(0.0) as i32).min(target.height as i32);
+            let x1 = ((mask.origin.x.0 + mask.size.width.0).ceil().max(0.0) as i32)
+                .min(target.width as i32);
+            let y1 = ((mask.origin.y.0 + mask.size.height.0).ceil().max(0.0) as i32)
+                .min(target.height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+
+            let channel0_srv = if sp.samples_scene {
+                self.capture_flipped_scene(target)?
+            } else {
+                self.globals.dummy_channel_srv.clone()
+            };
+
+            self.upload_shader_pass_uniforms(&sp.uniforms)?;
+
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let ctx = &devices.device_context;
+            let effect_buf = self
+                .globals
+                .effect_params_buffer
+                .as_ref()
+                .context("effect params buffer missing")?;
+
+            let bounds_params = EffectParams {
+                bounds_origin: [sp.bounds.origin.x.0, sp.bounds.origin.y.0],
+                bounds_size: [sp.bounds.size.width.0, sp.bounds.size.height.0],
+                viewport_size: [target.width as f32, target.height as f32],
+                ..EffectParams::default()
+            };
+            update_buffer(ctx, effect_buf, &[bounds_params])?;
+
+            let srvs = [
+                channel0_srv,
+                self.globals.dummy_channel_srv.clone(),
+                self.globals.dummy_channel_srv.clone(),
+                self.globals.dummy_channel_srv.clone(),
+            ];
+            let samplers = [
+                self.globals.clamp_sampler.clone(),
+                self.globals.clamp_sampler.clone(),
+                self.globals.clamp_sampler.clone(),
+                self.globals.clamp_sampler.clone(),
+            ];
+            let scissor = RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            };
+
+            unsafe {
+                ctx.RSSetState(&self.globals.scissor_rasterizer_state);
+                ctx.RSSetScissorRects(Some(slice::from_ref(&scissor)));
+                scissored = true;
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                ctx.VSSetShader(&self.effect_pipelines.shader_pass_vs, None);
+                ctx.PSSetShader(&ps, None);
+                ctx.OMSetBlendState(&self.effect_pipelines.premultiplied_blend, None, 0xFFFFFFFF);
+                ctx.PSSetConstantBuffers(
+                    0,
+                    Some(slice::from_ref(&self.globals.shader_pass_uniform_buffer)),
+                );
+                ctx.PSSetShaderResources(0, Some(&srvs));
+                ctx.PSSetSamplers(0, Some(&samplers));
+                ctx.Draw(4, 0);
+            }
+        }
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let ctx = &devices.device_context;
+        unsafe {
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+            ctx.PSSetShaderResources(0, Some(&empty_srvs));
+            ctx.PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            if scissored {
+                ctx.RSSetState(&self.globals.default_rasterizer_state);
+            }
         }
         Ok(())
     }
@@ -1033,33 +1629,54 @@ impl DirectComposition {
     }
 }
 
+impl DirectXEffectPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let load_vs = |module| -> Result<ID3D11VertexShader> {
+            let raw = RawShaderBytes::new(module, ShaderTarget::Vertex)?;
+            create_vertex_shader(device, raw.as_bytes())
+        };
+        let load_ps = |module| -> Result<ID3D11PixelShader> {
+            let raw = RawShaderBytes::new(module, ShaderTarget::Fragment)?;
+            create_fragment_shader(device, raw.as_bytes())
+        };
+
+        Ok(Self {
+            backdrop_blur_vs: load_vs(ShaderModule::BackdropBlur)?,
+            backdrop_blur_ps: load_ps(ShaderModule::BackdropBlur)?,
+            captured_surface_vs: load_vs(ShaderModule::CapturedSurface)?,
+            captured_surface_ps: load_ps(ShaderModule::CapturedSurface)?,
+            scene_flip_vs: load_vs(ShaderModule::SceneFlip)?,
+            scene_flip_ps: load_ps(ShaderModule::SceneFlip)?,
+            shader_pass_vs: load_vs(ShaderModule::ShaderPass)?,
+            premultiplied_blend: create_blend_state_for_path_rasterization(device)?,
+            opaque_copy_blend: create_blend_state_opaque_copy(device)?,
+        })
+    }
+}
+
 impl DirectXGlobalElements {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let effect_params_buffer = create_constant_buffer::<EffectParams>(device)?;
 
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
+        let sampler = create_linear_sampler(device, D3D11_TEXTURE_ADDRESS_WRAP)?;
+        let clamp_sampler = create_linear_sampler(device, D3D11_TEXTURE_ADDRESS_CLAMP)?;
+        let default_rasterizer_state = create_rasterizer_state(device, false)?;
+        let scissor_rasterizer_state = create_rasterizer_state(device, true)?;
+        let dummy_channel_srv = create_dummy_channel_srv(device)?;
 
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
+            effect_params_buffer,
+            shader_pass_uniform_buffer: None,
+            shader_pass_uniform_capacity: 0,
             sampler,
+            clamp_sampler,
+            default_rasterizer_state,
+            scissor_rasterizer_state,
+            dummy_channel_srv,
         })
     }
 }
@@ -1467,7 +2084,7 @@ fn create_path_intermediate_msaa_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1476,17 +2093,194 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
+    unsafe {
         let mut state = None;
         device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+    let rasterizer_state = create_rasterizer_state(device, false)?;
     unsafe { device_context.RSSetState(&rasterizer_state) };
     Ok(())
+}
+
+#[inline]
+fn create_linear_sampler(
+    device: &ID3D11Device,
+    address_mode: D3D11_TEXTURE_ADDRESS_MODE,
+) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: address_mode,
+        AddressV: address_mode,
+        AddressW: address_mode,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
+    };
+    let mut output = None;
+    unsafe { device.CreateSamplerState(&desc, Some(&mut output)) }?;
+    Ok(output)
+}
+
+#[inline]
+fn create_srv_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+    let texture = texture.unwrap();
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }?;
+    Ok((texture, srv))
+}
+
+#[inline]
+fn create_render_target_srv_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(
+    ID3D11Texture2D,
+    Option<ID3D11RenderTargetView>,
+    Option<ID3D11ShaderResourceView>,
+)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+    let texture = texture.unwrap();
+    let mut rtv = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }?;
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }?;
+    Ok((texture, rtv, srv))
+}
+
+#[inline]
+fn create_dummy_channel_srv(device: &ID3D11Device) -> Result<Option<ID3D11ShaderResourceView>> {
+    let pixel = [0u8; 4];
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixel.as_ptr().cast(),
+        SysMemPitch: 4,
+        SysMemSlicePitch: 4,
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut texture)) }?;
+    let texture = texture.unwrap();
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }?;
+    Ok(srv)
+}
+
+#[inline]
+fn create_blend_state_opaque_copy(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = false.into();
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+fn compile_hlsl_pixel_shader(
+    device: &ID3D11Device,
+    source: &str,
+    entry_point: &str,
+) -> Result<ID3D11PixelShader> {
+    let entry_cstr =
+        std::ffi::CString::new(entry_point).context("invalid HLSL fragment entry point name")?;
+    let target = b"ps_5_0\0";
+    let mut blob: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    let hr = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR::from_raw(entry_cstr.as_ptr().cast()),
+            PCSTR::from_raw(target.as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        )
+    };
+    if let Err(err) = hr {
+        if let Some(error_blob) = errors {
+            let msg = unsafe {
+                std::ffi::CStr::from_ptr(error_blob.GetBufferPointer() as *const i8)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            anyhow::bail!("D3DCompile failed: {msg}");
+        }
+        return Err(err.into());
+    }
+    let blob = blob.context("D3DCompile produced no bytecode blob")?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+    };
+    create_fragment_shader(device, bytes)
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -1716,6 +2510,10 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         EmojiRasterization,
+        BackdropBlur,
+        CapturedSurface,
+        SceneFlip,
+        ShaderPass,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1792,6 +2590,22 @@ pub(crate) mod shader_resources {
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
                     ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropBlur => match target {
+                    ShaderTarget::Vertex => BACKDROP_BLUR_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_BLUR_FRAGMENT_BYTES,
+                },
+                ShaderModule::CapturedSurface => match target {
+                    ShaderTarget::Vertex => CAPTURED_SURFACE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => CAPTURED_SURFACE_FRAGMENT_BYTES,
+                },
+                ShaderModule::SceneFlip => match target {
+                    ShaderTarget::Vertex => SCENE_FLIP_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SCENE_FLIP_FRAGMENT_BYTES,
+                },
+                ShaderModule::ShaderPass => match target {
+                    ShaderTarget::Vertex => SHADER_PASS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SHADER_PASS_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1880,6 +2694,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
+                ShaderModule::BackdropBlur => "backdrop_blur",
+                ShaderModule::CapturedSurface => "captured_surface",
+                ShaderModule::SceneFlip => "scene_flip",
+                ShaderModule::ShaderPass => "shader_pass",
             }
         }
     }

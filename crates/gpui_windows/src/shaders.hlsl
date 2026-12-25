@@ -1266,3 +1266,172 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Visual-parity effect passes
+**              (BackdropBlur, CapturedSurface, SceneFlip, ShaderPass)
+**
+*/
+
+cbuffer EffectParams : register(b2) {
+    float2 effect_bounds_origin;
+    float2 effect_bounds_size;
+    float2 effect_mask_origin;
+    float2 effect_mask_size;
+    float4 effect_corner_radii; // top_left, top_right, bottom_right, bottom_left
+    float2 effect_viewport_size;
+    float effect_param0; // blur_radius for backdrop blur, opacity for captured surface
+    float effect_param1; // unused / padding
+};
+
+float4 effect_to_ndc(float2 pos, float2 viewport_size) {
+    float2 ndc = pos / viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    return float4(ndc, 0.0, 1.0);
+}
+
+float4 effect_clip_distances(float2 pos, float2 mask_origin, float2 mask_size) {
+    float2 tl = pos - mask_origin;
+    float2 br = mask_origin + mask_size - pos;
+    return float4(tl.x, br.x, tl.y, br.y);
+}
+
+float effect_quad_sdf(float2 pt, float2 origin, float2 size, float4 radii) {
+    Bounds b;
+    b.origin = origin;
+    b.size = size;
+    Corners c;
+    c.top_left = radii.x;
+    c.top_right = radii.y;
+    c.bottom_right = radii.z;
+    c.bottom_left = radii.w;
+    return quad_sdf(pt, b, c);
+}
+
+// --- Backdrop blur (48-tap Vogel-disk Gaussian matching gpui_macos & gpui_wgpu) ---
+
+struct BackdropBlurVertexOutput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 clip_distance : SV_ClipDistance;
+};
+
+struct BackdropBlurFragmentInput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id : SV_VertexID) {
+    float2 unit = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 screen_pos = effect_bounds_origin + unit * effect_bounds_size;
+
+    BackdropBlurVertexOutput output;
+    output.position = effect_to_ndc(screen_pos, effect_viewport_size);
+    output.uv = screen_pos / effect_viewport_size;
+    output.clip_distance = effect_clip_distances(screen_pos, effect_mask_origin, effect_mask_size);
+    return output;
+}
+
+float4 backdrop_blur_fragment(BackdropBlurFragmentInput input) : SV_Target {
+    float2 dims;
+    t_sprite.GetDimensions(dims.x, dims.y);
+    float2 texel = float2(1.0, 1.0) / max(dims, float2(1.0, 1.0));
+    float radius = max(effect_param0, 1.0);
+    float sigma = radius * 0.5;
+    float two_sigma2 = 2.0 * sigma * sigma;
+    const float golden_angle = 2.39996323;
+    const int taps = 48;
+
+    float3 accum = t_sprite.SampleLevel(s_sprite, input.uv, 0.0).rgb;
+    float weight_sum = 1.0;
+
+    [loop]
+    for (int i = 0; i < taps; i++) {
+        float fi = float(i);
+        float t = (fi + 0.5) / float(taps);
+        float r = radius * sqrt(t);
+        float theta = fi * golden_angle;
+        float2 offset = float2(cos(theta), sin(theta)) * r * texel;
+        float w = exp(-(r * r) / two_sigma2);
+        accum += t_sprite.SampleLevel(s_sprite, input.uv + offset, 0.0).rgb * w;
+        weight_sum += w;
+    }
+
+    float3 blurred = accum / weight_sum;
+    float distance = effect_quad_sdf(
+        input.position.xy,
+        effect_bounds_origin,
+        effect_bounds_size,
+        effect_corner_radii
+    );
+    float mask = saturate(0.5 - distance);
+    return float4(blurred, 1.0) * mask;
+}
+
+// --- Off-tree captured surface compositing ---
+
+struct CapturedSurfaceVertexOutput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 clip_distance : SV_ClipDistance;
+};
+
+struct CapturedSurfaceFragmentInput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+CapturedSurfaceVertexOutput captured_surface_vertex(uint vertex_id : SV_VertexID) {
+    float2 unit = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 screen_pos = effect_bounds_origin + unit * effect_bounds_size;
+
+    CapturedSurfaceVertexOutput output;
+    output.position = effect_to_ndc(screen_pos, effect_viewport_size);
+    output.uv = unit;
+    output.clip_distance = effect_clip_distances(screen_pos, effect_mask_origin, effect_mask_size);
+    return output;
+}
+
+float4 captured_surface_fragment(CapturedSurfaceFragmentInput input) : SV_Target {
+    float4 sample = t_sprite.SampleLevel(s_sprite, input.uv, 0.0);
+    float distance = effect_quad_sdf(
+        input.position.xy,
+        effect_bounds_origin,
+        effect_bounds_size,
+        effect_corner_radii
+    );
+    float coverage = saturate(0.5 - distance) * effect_param0;
+    return sample * coverage;
+}
+
+// --- Fullscreen scene vertical-flip copy (Shadertoy iChannel0 OpenGL Y-origin) ---
+
+struct SceneFlipVertexOutput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+SceneFlipVertexOutput scene_flip_vertex(uint vertex_id : SV_VertexID) {
+    float2 unit = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+
+    SceneFlipVertexOutput output;
+    output.position = float4(unit.x * 2.0 - 1.0, 1.0 - unit.y * 2.0, 0.0, 1.0);
+    output.uv = float2(unit.x, 1.0 - unit.y);
+    return output;
+}
+
+float4 scene_flip_fragment(SceneFlipVertexOutput input) : SV_Target {
+    return t_sprite.SampleLevel(s_sprite, input.uv, 0.0);
+}
+
+// --- Generic bounded/fullscreen vertex stage for naga-translated ShaderPass pixel shaders ---
+
+float4 shader_pass_vertex(uint vertex_id : SV_VertexID) : SV_Position {
+    float2 unit = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 screen_pos = effect_bounds_origin + unit * effect_bounds_size;
+    return effect_to_ndc(screen_pos, effect_viewport_size);
+}
+
+float4 shader_pass_fragment(float4 position : SV_Position) : SV_Target {
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
