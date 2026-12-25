@@ -56,6 +56,9 @@ struct HeadlessWindowState {
     input_handler: Option<PlatformInputHandler>,
     title: Option<String>,
     is_fullscreen: bool,
+    #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+    renderer: Option<gpui_wgpu::WgpuRenderer>,
+    fallback_atlas: Arc<HeadlessAtlas>,
 }
 
 pub(crate) struct HeadlessWindow(Rc<RefCell<HeadlessWindowState>>);
@@ -79,12 +82,38 @@ impl raw_window_handle::HasDisplayHandle for HeadlessWindow {
 
 impl HeadlessWindow {
     pub(crate) fn new(params: WindowParams, display: Rc<dyn PlatformDisplay>) -> Self {
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        let renderer = gpui_wgpu::WgpuContext::new_headless()
+            .and_then(|ctx| {
+                gpui_wgpu::WgpuRenderer::new_headless(
+                    &ctx,
+                    Size {
+                        width: DevicePixels(
+                            f32::from(params.bounds.size.width).round().max(1.0) as i32
+                        ),
+                        height: DevicePixels(
+                            f32::from(params.bounds.size.height).round().max(1.0) as i32
+                        ),
+                    },
+                )
+            })
+            .map_err(|err| {
+                log::warn!(
+                    "HeadlessWindow falling back to no-op atlas (no headless wgpu adapter): {err:#}"
+                );
+                err
+            })
+            .ok();
+
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.bounds,
             display,
             input_handler: None,
             title: None,
             is_fullscreen: false,
+            #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+            renderer,
+            fallback_atlas: Arc::new(HeadlessAtlas::default()),
         })))
     }
 }
@@ -107,7 +136,15 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        self.0.borrow_mut().bounds.size = size;
+        let mut state = self.0.borrow_mut();
+        state.bounds.size = size;
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        if let Some(renderer) = state.renderer.as_mut() {
+            renderer.update_drawable_size(Size {
+                width: DevicePixels(f32::from(size.width).round().max(1.0) as i32),
+                height: DevicePixels(f32::from(size.height).round().max(1.0) as i32),
+            });
+        }
     }
 
     fn scale_factor(&self) -> f32 {
@@ -216,7 +253,12 @@ impl PlatformWindow for HeadlessWindow {
     fn draw(&self, _scene: &Scene) {}
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        Arc::new(HeadlessAtlas::default())
+        let state = self.0.borrow();
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        if let Some(renderer) = state.renderer.as_ref() {
+            return renderer.sprite_atlas().clone();
+        }
+        state.fallback_atlas.clone()
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -226,7 +268,32 @@ impl PlatformWindow for HeadlessWindow {
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        if let Some(renderer) = self.0.borrow().renderer.as_ref() {
+            return Some(renderer.gpu_specs());
+        }
         None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        #[cfg(feature = "gpui_wgpu")]
+        {
+            let mut state = self.0.borrow_mut();
+            let size = Size {
+                width: DevicePixels(f32::from(state.bounds.size.width).round().max(1.0) as i32),
+                height: DevicePixels(f32::from(state.bounds.size.height).round().max(1.0) as i32),
+            };
+            let renderer = state.renderer.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("HeadlessWindow has no wgpu adapter for render_to_image")
+            })?;
+            renderer.render_to_image(scene, size)
+        }
+        #[cfg(not(feature = "gpui_wgpu"))]
+        {
+            let _ = scene;
+            anyhow::bail!("HeadlessWindow compiled without gpui_wgpu feature")
+        }
     }
 }
 

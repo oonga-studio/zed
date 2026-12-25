@@ -81,6 +81,114 @@ impl WgpuContext {
         Self::new_with_options(instance, surface, compositor_gpu, true)
     }
 
+    /// Creates a surfaceless headless `WgpuContext` suitable for offscreen texture rendering
+    /// and readback without a display server (prefers hardware Vulkan/GPU adapters and falls
+    /// back to software renderers such as Mesa lavapipe).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_headless() -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+
+        let (adapter, device, queue, dual_source_blending, color_texture_format) =
+            gpui::block_on(Self::select_headless_adapter_and_device(&instance))?;
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let device_lost = Arc::clone(&device_lost);
+            move |reason, message| {
+                log::error!("wgpu headless device lost: reason={reason:?}, message={message}");
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    device_lost.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let backend = WgpuBackend::Native(adapter.get_info().backend);
+        log::info!(
+            "Selected headless GPU adapter: {:?} ({:?}, {:?})",
+            adapter.get_info().name,
+            adapter.get_info().backend,
+            adapter.get_info().device_type,
+        );
+
+        Ok(Self {
+            instance,
+            adapter,
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            backend,
+            dual_source_blending,
+            color_texture_format,
+            device_lost,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn select_headless_adapter_and_device(
+        instance: &wgpu::Instance,
+    ) -> anyhow::Result<(
+        wgpu::Adapter,
+        wgpu::Device,
+        wgpu::Queue,
+        bool,
+        TextureFormat,
+    )> {
+        let mut adapters: Vec<_> = instance
+            .enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::GL)
+            .await;
+
+        if adapters.is_empty() {
+            anyhow::bail!("No headless GPU adapters found (Vulkan/GL)");
+        }
+
+        adapters.sort_by_key(|adapter| {
+            let info = adapter.get_info();
+            let type_priority: u8 = match info.device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::Other => 2,
+                wgpu::DeviceType::VirtualGpu => 3,
+                wgpu::DeviceType::Cpu => 4,
+            };
+            let backend_priority: u8 = match info.backend {
+                wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+                _ => 1,
+            };
+            (type_priority, backend_priority)
+        });
+
+        let mut last_err = None;
+        for adapter in adapters {
+            let info = adapter.get_info();
+            match Self::create_device(&adapter).await {
+                Ok((device, queue, dual_source_blending, color_texture_format)) => {
+                    return Ok((
+                        adapter,
+                        device,
+                        queue,
+                        dual_source_blending,
+                        color_texture_format,
+                    ));
+                }
+                Err(err) => {
+                    log::info!(
+                        "Headless adapter {} ({:?}) failed: {err}",
+                        info.name,
+                        info.backend
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No usable headless wgpu adapter found")))
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn new_with_options(
         instance: wgpu::Instance,
