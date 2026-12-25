@@ -9,7 +9,7 @@ use refineable::Refineable;
 /// An opaque GPU-backed off-tree render target handle produced by
 /// [`Window::render_view_to_surface`] on non-macOS platforms (e.g. `gpui_wgpu` / `gpui_windows`).
 #[cfg(not(target_os = "macos"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapturedSurface {
     /// Renderer-owned capture identifier (typically the captured view's `EntityId::as_u64`).
     pub id: u64,
@@ -129,15 +129,15 @@ impl Element for Surface {
             #[cfg(not(target_os = "macos"))]
             SurfaceSource::Captured(captured) => {
                 let size = crate::size(
-                    crate::px(captured.width as f32),
-                    crate::px(captured.height as f32),
+                    crate::DevicePixels(captured.width as i32),
+                    crate::DevicePixels(captured.height as i32),
                 );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 let mut style = Style::default();
                 style.refine(&self.style);
                 let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                 window.with_element_opacity(style.opacity, |window| {
-                    window.paint_surface(new_bounds, corner_radii, captured.clone())
+                    window.paint_surface(new_bounds, corner_radii, *captured)
                 });
             }
         }
