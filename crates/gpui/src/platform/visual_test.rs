@@ -35,6 +35,8 @@ pub struct VisualTestPlatform {
     foreground_executor: ForegroundExecutor,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    primary: Mutex<Option<ClipboardItem>>,
     #[cfg(target_os = "macos")]
     find_pasteboard: Mutex<Option<ClipboardItem>>,
     quit_requested: Cell<bool>,
@@ -57,6 +59,8 @@ impl VisualTestPlatform {
             foreground_executor,
             platform,
             clipboard: Mutex::new(None),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            primary: Mutex::new(None),
             #[cfg(target_os = "macos")]
             find_pasteboard: Mutex::new(None),
             quit_requested: Cell::new(false),
@@ -234,6 +238,16 @@ impl Platform for VisualTestPlatform {
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
         *self.clipboard.lock() = Some(item);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_from_primary(&self) -> Option<ClipboardItem> {
+        self.primary.lock().clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_to_primary(&self, item: ClipboardItem) {
+        *self.primary.lock() = Some(item);
     }
 
     #[cfg(target_os = "macos")]
