@@ -1949,6 +1949,21 @@ impl PlatformWindow for WaylandWindow {
         state.renderer.render_to_image(scene, size)
     }
 
+    fn render_scene_to_surface(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> anyhow::Result<gpui::CapturedSurface> {
+        self.borrow_mut()
+            .renderer
+            .render_scene_to_surface(scene, size, capture)
+    }
+
+    fn release_surface_capture(&self, capture: u64) {
+        self.borrow_mut().renderer.release_surface_capture(capture);
+    }
+
     fn schedule_frame(&self) {
         self.0.schedule_frame();
     }

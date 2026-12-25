@@ -872,6 +872,8 @@ pub struct PaintSurface {
     pub opacity: f32,
     #[cfg(target_os = "macos")]
     pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    #[cfg(not(target_os = "macos"))]
+    pub captured: crate::CapturedSurface,
 }
 
 impl From<PaintSurface> for Primitive {

@@ -1751,6 +1751,27 @@ impl PlatformWindow for X11Window {
         inner.renderer.render_to_image(scene, size)
     }
 
+    fn render_scene_to_surface(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> anyhow::Result<gpui::CapturedSurface> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .render_scene_to_surface(scene, size, capture)
+    }
+
+    fn release_surface_capture(&self, capture: u64) {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .release_surface_capture(capture);
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let inner = self.0.state.borrow();
         inner.renderer.sprite_atlas().clone()

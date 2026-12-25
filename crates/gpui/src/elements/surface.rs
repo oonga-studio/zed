@@ -6,18 +6,41 @@ use crate::{
 use core_video::pixel_buffer::CVPixelBuffer;
 use refineable::Refineable;
 
+/// An opaque GPU-backed off-tree render target handle produced by
+/// [`Window::render_view_to_surface`] on non-macOS platforms (e.g. `gpui_wgpu` / `gpui_windows`).
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedSurface {
+    /// Renderer-owned capture identifier (typically the captured view's `EntityId::as_u64`).
+    pub id: u64,
+    /// Surface width in device pixels.
+    pub width: u32,
+    /// Surface height in device pixels.
+    pub height: u32,
+}
+
 /// A source of a surface's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceSource {
     /// A macOS image buffer from CoreVideo
     #[cfg(target_os = "macos")]
     Surface(CVPixelBuffer),
+    /// A renderer-owned GPU surface texture on non-macOS backends.
+    #[cfg(not(target_os = "macos"))]
+    Captured(CapturedSurface),
 }
 
 #[cfg(target_os = "macos")]
 impl From<CVPixelBuffer> for SurfaceSource {
     fn from(value: CVPixelBuffer) -> Self {
         SurfaceSource::Surface(value)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl From<CapturedSurface> for SurfaceSource {
+    fn from(value: CapturedSurface) -> Self {
+        SurfaceSource::Captured(value)
     }
 }
 
@@ -29,7 +52,6 @@ pub struct Surface {
 }
 
 /// Create a new surface element.
-#[cfg(target_os = "macos")]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -86,10 +108,10 @@ impl Element for Surface {
         &mut self,
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
-        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] window: &mut Window,
+        window: &mut Window,
         _: &mut App,
     ) {
         match &self.source {
@@ -104,8 +126,20 @@ impl Element for Surface {
                     window.paint_surface(new_bounds, corner_radii, surface.clone())
                 });
             }
-            #[allow(unreachable_patterns)]
-            _ => {}
+            #[cfg(not(target_os = "macos"))]
+            SurfaceSource::Captured(captured) => {
+                let size = crate::size(
+                    crate::px(captured.width as f32),
+                    crate::px(captured.height as f32),
+                );
+                let new_bounds = self.object_fit.get_bounds(bounds, size);
+                let mut style = Style::default();
+                style.refine(&self.style);
+                let corner_radii = style.corner_radii.to_pixels(window.rem_size());
+                window.with_element_opacity(style.opacity, |window| {
+                    window.paint_surface(new_bounds, corner_radii, captured.clone())
+                });
+            }
         }
     }
 }

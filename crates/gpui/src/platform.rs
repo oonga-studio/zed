@@ -1010,6 +1010,22 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Lets capture `capture`'s buffer go once the frames that paint it are done.
     #[cfg(target_os = "macos")]
     fn release_surface_capture(&self, _capture: u64) {}
+
+    /// Renders an explicitly-provided `scene` into capture `capture`'s GPU-resident offscreen
+    /// texture sized to `size` — the cross-platform path behind [`crate::Window::render_view_to_surface`].
+    #[cfg(not(target_os = "macos"))]
+    fn render_scene_to_surface(
+        &self,
+        _scene: &Scene,
+        _size: Size<DevicePixels>,
+        _capture: u64,
+    ) -> Result<crate::CapturedSurface> {
+        anyhow::bail!("render_scene_to_surface is not implemented for this platform")
+    }
+
+    /// Lets capture `capture`'s GPU texture go once the frames that paint it are done.
+    #[cfg(not(target_os = "macos"))]
+    fn release_surface_capture(&self, _capture: u64) {}
 }
 
 /// A renderer for headless windows that can produce real rendered output.

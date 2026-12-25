@@ -1141,7 +1141,6 @@ pub struct Window {
     text_system: Arc<WindowTextSystem>,
     /// Each captured view's own line layout frames, swapped in for its capture so the capture
     /// reuses the lines it shaped last time and leaves the window's frames alone.
-    #[cfg(target_os = "macos")]
     captured_line_layouts: FxHashMap<EntityId, crate::LineLayoutFrames>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -1835,7 +1834,6 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             text_system,
-            #[cfg(target_os = "macos")]
             captured_line_layouts: FxHashMap::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -2493,7 +2491,7 @@ impl Window {
     /// view is captured no more.
     ///
     /// Must be called outside this window's own `draw` (it borrows the shared element
-    /// arena, which a `draw` in progress is using). macOS-only (CoreVideo/Metal).
+    /// arena, which a `draw` in progress is using).
     #[cfg(target_os = "macos")]
     pub fn render_view_to_surface<V: Render>(
         &mut self,
@@ -2508,14 +2506,28 @@ impl Window {
             .render_scene_to_surface(&scene, device_size, view.entity_id().as_u64())
     }
 
+    /// Render `view` off-tree into a GPU-resident surface handle on non-macOS backends.
+    #[cfg(not(target_os = "macos"))]
+    pub fn render_view_to_surface<V: Render>(
+        &mut self,
+        view: &Entity<V>,
+        size: Size<Pixels>,
+        scale_factor: f32,
+        cx: &mut App,
+    ) -> anyhow::Result<crate::CapturedSurface> {
+        let scene = self.capture_view_scene(view.clone().into(), size, scale_factor, cx);
+        let device_size = size.to_device_pixels(scale_factor);
+        self.platform_window
+            .render_scene_to_surface(&scene, device_size, view.entity_id().as_u64())
+    }
+
     /// Lay out and paint `view` as a root at `size`, at `scale_factor` device pixels per
     /// layout pixel, returning the resulting [`Scene`] while leaving the window's live
     /// `rendered_frame`, `next_frame`, `viewport_size`, scale factor and focus exactly as they
     /// were. A throwaway frame is swapped in for the duration of the capture, so this is
     /// side-effect-free with respect to the on-screen frame.
     /// Factored out from [`Window::render_view_to_surface`] so the capture (pure
-    /// layout/paint, no GPU) is testable without Metal.
-    #[cfg(target_os = "macos")]
+    /// layout/paint, no GPU) is testable without a GPU.
     fn capture_view_scene(
         &mut self,
         view: AnyView,
@@ -2586,7 +2598,6 @@ impl Window {
     }
 
     /// Drops what the window keeps between captures of `view`, once it is captured no more.
-    #[cfg(target_os = "macos")]
     pub fn release_view_capture(&mut self, view: EntityId) {
         self.captured_line_layouts.remove(&view);
         self.platform_window.release_surface_capture(view.as_u64());
@@ -4846,20 +4857,49 @@ impl Window {
         });
     }
 
+    /// Paint a renderer-owned captured surface into the scene for the next frame at the current
+    /// z-index, faded by the opacity of the elements it is painted in.
+    #[cfg(not(target_os = "macos"))]
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        captured: crate::CapturedSurface,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(bounds.size)
+            .scale(self.scale_factor());
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            corner_radii,
+            opacity: self.element_opacity(),
+            captured,
+        });
+    }
+
     /// The scene this window drew last, for a test to read what was painted.
     #[cfg(any(test, feature = "test-support"))]
     pub fn rendered_scene(&self) -> &crate::Scene {
         &self.rendered_frame.scene
     }
 
-    /// Paint a shader pass into the scene for the next frame at the current z-index: a pre-compiled Metal
-    /// fragment shader (`msl`, entry `fragment_entry`) run over `bounds`, bound with `uniforms` (packed to
-    /// the shader's contract) and — when `samples_scene` — the captured scene as `iChannel0`. `shader_id`
-    /// keys the renderer's compiled-pipeline cache, so a given shader is compiled once and reused.
+    /// Paint a shader pass into the scene for the next frame at the current z-index: a pre-compiled
+    /// fragment shader (`msl`: MSL on macOS, WGSL on wgpu/Linux, HLSL on DX11/Windows; entry
+    /// `fragment_entry`) run over `bounds`, bound with `uniforms` (packed to the shader's contract)
+    /// and — when `samples_scene` — the captured scene as `iChannel0`. `shader_id` keys the
+    /// renderer's compiled-pipeline cache, so a given shader is compiled once and reused.
     ///
-    /// The renderer is generic (it runs compiled MSL, not GLSL); GLSL→MSL translation lives in the caller
-    /// (the Wingman `shader` lib). This method should only be called during the paint phase of drawing.
-    #[cfg(target_os = "macos")]
+    /// The renderer is generic (it runs backend shader source, not GLSL); GLSL translation lives in
+    /// the caller (the Wingman `shader` lib). This method should only be called during the paint
+    /// phase of drawing.
     pub fn paint_shader_pass(
         &mut self,
         bounds: Bounds<Pixels>,

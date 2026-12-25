@@ -295,6 +295,38 @@ impl PlatformWindow for HeadlessWindow {
             anyhow::bail!("HeadlessWindow compiled without gpui_wgpu feature")
         }
     }
+
+    fn render_scene_to_surface(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> anyhow::Result<gpui::CapturedSurface> {
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        {
+            let mut state = self.0.borrow_mut();
+            let renderer = state.renderer.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("HeadlessWindow has no wgpu adapter for render_scene_to_surface")
+            })?;
+            renderer.render_scene_to_surface(scene, size, capture)
+        }
+        #[cfg(not(all(feature = "gpui_wgpu", any(test, feature = "test-support"))))]
+        {
+            let _ = (scene, size, capture);
+            anyhow::bail!("HeadlessWindow compiled without headless wgpu renderer")
+        }
+    }
+
+    fn release_surface_capture(&self, capture: u64) {
+        #[cfg(all(feature = "gpui_wgpu", any(test, feature = "test-support")))]
+        if let Some(renderer) = self.0.borrow_mut().renderer.as_mut() {
+            renderer.release_surface_capture(capture);
+        }
+        #[cfg(not(all(feature = "gpui_wgpu", any(test, feature = "test-support"))))]
+        {
+            let _ = capture;
+        }
+    }
 }
 
 /// Allocates atlas tiles without uploading pixels, so glyph and sprite

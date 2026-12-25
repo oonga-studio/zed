@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    ScaledPixels, Scene, ShaderPass, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -41,6 +41,13 @@ const SUBPIXEL_SHADERS: &str = concat!(
     include_str!("shaders_storage.wgsl"),
     include_str!("shaders_subpixel.wgsl"),
 );
+
+/// Visual-parity effect shaders: backdrop blur, fullscreen scene flip/blit,
+/// off-tree captured surface compositing, and the vertex stage paired with
+/// naga-translated ShaderPass fragment shaders.
+const EFFECTS_SHADERS: &str = include_str!("shaders_effects.wgsl");
+
+const INITIAL_EFFECT_UNIFORM_CAPACITY: u64 = 64 * 1024;
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -82,6 +89,28 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EffectParams {
+    bounds_origin: [f32; 2],
+    bounds_size: [f32; 2],
+    mask_origin: [f32; 2],
+    mask_size: [f32; 2],
+    corner_radii: [f32; 4],
+    viewport_size: [f32; 2],
+    param0: f32,
+    param1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShaderPassBounds {
+    bounds_origin: [f32; 2],
+    bounds_size: [f32; 2],
+    viewport_size: [f32; 2],
+    pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -132,6 +161,13 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    backdrop_blur: wgpu::RenderPipeline,
+    scene_flip: wgpu::RenderPipeline,
+    scene_blit: wgpu::RenderPipeline,
+    #[cfg(not(target_os = "macos"))]
+    captured_surface: wgpu::RenderPipeline,
+    effects_shader_module: wgpu::ShaderModule,
+    shader_pass_pipeline_layout: wgpu::PipelineLayout,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -159,6 +195,9 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    effect: wgpu::BindGroupLayout,
+    shader_pass_frag: wgpu::BindGroupLayout,
+    shader_pass_vert: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -176,6 +215,155 @@ enum InstanceData {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchSet {
+    Window,
+    #[cfg(not(target_os = "macos"))]
+    Capture,
+}
+
+#[derive(Default)]
+struct ScratchTextures {
+    width: u32,
+    height: u32,
+    path_intermediate_texture: Option<wgpu::Texture>,
+    path_intermediate_view: Option<wgpu::TextureView>,
+    path_msaa_texture: Option<wgpu::Texture>,
+    path_msaa_view: Option<wgpu::TextureView>,
+    backdrop_texture: Option<wgpu::Texture>,
+    backdrop_view: Option<wgpu::TextureView>,
+    intermediate_frame_texture: Option<wgpu::Texture>,
+    intermediate_frame_view: Option<wgpu::TextureView>,
+}
+
+impl ScratchTextures {
+    fn invalidate(&mut self) {
+        if let Some(ref texture) = self.path_intermediate_texture {
+            texture.destroy();
+        }
+        if let Some(ref texture) = self.path_msaa_texture {
+            texture.destroy();
+        }
+        if let Some(ref texture) = self.backdrop_texture {
+            texture.destroy();
+        }
+        if let Some(ref texture) = self.intermediate_frame_texture {
+            texture.destroy();
+        }
+        self.width = 0;
+        self.height = 0;
+        self.path_intermediate_texture = None;
+        self.path_intermediate_view = None;
+        self.path_msaa_texture = None;
+        self.path_msaa_view = None;
+        self.backdrop_texture = None;
+        self.backdrop_view = None;
+        self.intermediate_frame_texture = None;
+        self.intermediate_frame_view = None;
+    }
+
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        path_sample_count: u32,
+    ) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.width == width && self.height == height && self.path_intermediate_texture.is_some()
+        {
+            return;
+        }
+        self.invalidate();
+        let (t, v) = WgpuRenderer::create_path_intermediate(device, format, width, height);
+        self.path_intermediate_texture = Some(t);
+        self.path_intermediate_view = Some(v);
+
+        let (msaa_t, msaa_v) =
+            WgpuRenderer::create_msaa_if_needed(device, format, width, height, path_sample_count)
+                .map(|(t, v)| (Some(t), Some(v)))
+                .unwrap_or((None, None));
+        self.path_msaa_texture = msaa_t;
+        self.path_msaa_view = msaa_v;
+        self.width = width;
+        self.height = height;
+    }
+
+    fn ensure_backdrop(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        if self.backdrop_texture.is_none() {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("backdrop_scratch"),
+                size: wgpu::Extent3d {
+                    width: self.width.max(1),
+                    height: self.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.backdrop_texture = Some(texture);
+            self.backdrop_view = Some(view);
+        }
+        (
+            self.backdrop_texture.as_ref().unwrap().clone(),
+            self.backdrop_view.as_ref().unwrap().clone(),
+        )
+    }
+
+    fn ensure_intermediate_frame(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        if self.intermediate_frame_texture.is_none() {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("intermediate_frame"),
+                size: wgpu::Extent3d {
+                    width: self.width.max(1),
+                    height: self.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.intermediate_frame_texture = Some(texture);
+            self.intermediate_frame_view = Some(view);
+        }
+        (
+            self.intermediate_frame_texture.as_ref().unwrap().clone(),
+            self.intermediate_frame_view.as_ref().unwrap().clone(),
+        )
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct CapturedSurfaceTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
@@ -184,22 +372,44 @@ struct WgpuResources {
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
+    clamp_sampler: wgpu::Sampler,
+    _dummy_channel_texture: wgpu::Texture,
+    dummy_channel_view: wgpu::TextureView,
+    dummy_effect_uniform_buffer: wgpu::Buffer,
+    effect_uniform_buffer: wgpu::Buffer,
+    effect_uniform_capacity: u64,
+    uniform_alignment: u64,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     path_globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
-    path_intermediate_texture: Option<wgpu::Texture>,
-    path_intermediate_view: Option<wgpu::TextureView>,
-    path_msaa_texture: Option<wgpu::Texture>,
-    path_msaa_view: Option<wgpu::TextureView>,
+    window_scratch: ScratchTextures,
+    #[cfg(not(target_os = "macos"))]
+    capture_scratch: ScratchTextures,
+    shader_pass_pipelines: collections::HashMap<u64, Option<wgpu::RenderPipeline>>,
+    #[cfg(not(target_os = "macos"))]
+    captured_surfaces: collections::HashMap<u64, CapturedSurfaceTexture>,
 }
 
 impl WgpuResources {
     fn invalidate_intermediate_textures(&mut self) {
-        self.path_intermediate_texture = None;
-        self.path_intermediate_view = None;
-        self.path_msaa_texture = None;
-        self.path_msaa_view = None;
+        self.window_scratch.invalidate();
+    }
+
+    fn scratch(&self, set: ScratchSet) -> &ScratchTextures {
+        match set {
+            ScratchSet::Window => &self.window_scratch,
+            #[cfg(not(target_os = "macos"))]
+            ScratchSet::Capture => &self.capture_scratch,
+        }
+    }
+
+    fn scratch_mut(&mut self, set: ScratchSet) -> &mut ScratchTextures {
+        match set {
+            ScratchSet::Window => &mut self.window_scratch,
+            #[cfg(not(target_os = "macos"))]
+            ScratchSet::Capture => &mut self.capture_scratch,
+        }
     }
 }
 
@@ -359,69 +569,83 @@ impl WgpuRenderer {
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
-        let (surface_format, transparent_alpha_mode, opaque_alpha_mode, present_mode) =
-            if let Some(surface) = &surface {
-                let surface_caps = surface.get_capabilities(&context.adapter);
-                let preferred_formats = [
-                    wgpu::TextureFormat::Bgra8Unorm,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                ];
-                let surface_format = preferred_formats
+        let (
+            surface_format,
+            transparent_alpha_mode,
+            opaque_alpha_mode,
+            present_mode,
+            surface_usage,
+        ) = if let Some(surface) = &surface {
+            let surface_caps = surface.get_capabilities(&context.adapter);
+            let preferred_formats = [
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ];
+            let surface_format = preferred_formats
+                .iter()
+                .find(|f| surface_caps.formats.contains(f))
+                .copied()
+                .or_else(|| surface_caps.formats.iter().find(|f| !f.is_srgb()).copied())
+                .or_else(|| surface_caps.formats.first().copied())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Surface reports no supported texture formats for adapter {:?}",
+                        context.adapter.get_info().name
+                    )
+                })?;
+
+            let pick_alpha_mode = |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
+                preferences
                     .iter()
-                    .find(|f| surface_caps.formats.contains(f))
+                    .find(|p| surface_caps.alpha_modes.contains(p))
                     .copied()
-                    .or_else(|| surface_caps.formats.iter().find(|f| !f.is_srgb()).copied())
-                    .or_else(|| surface_caps.formats.first().copied())
+                    .or_else(|| surface_caps.alpha_modes.first().copied())
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "Surface reports no supported texture formats for adapter {:?}",
+                            "Surface reports no supported alpha modes for adapter {:?}",
                             context.adapter.get_info().name
                         )
-                    })?;
-
-                let pick_alpha_mode = |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
-                    preferences
-                        .iter()
-                        .find(|p| surface_caps.alpha_modes.contains(p))
-                        .copied()
-                        .or_else(|| surface_caps.alpha_modes.first().copied())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Surface reports no supported alpha modes for adapter {:?}",
-                                context.adapter.get_info().name
-                            )
-                        })
-                };
-
-                let transparent_alpha_mode = pick_alpha_mode(&[
-                    wgpu::CompositeAlphaMode::PreMultiplied,
-                    wgpu::CompositeAlphaMode::Inherit,
-                ])?;
-
-                let opaque_alpha_mode = pick_alpha_mode(&[
-                    wgpu::CompositeAlphaMode::Opaque,
-                    wgpu::CompositeAlphaMode::Inherit,
-                ])?;
-
-                let present_mode = config
-                    .preferred_present_mode
-                    .filter(|mode| surface_caps.present_modes.contains(mode))
-                    .unwrap_or(wgpu::PresentMode::Fifo);
-
-                (
-                    surface_format,
-                    transparent_alpha_mode,
-                    opaque_alpha_mode,
-                    present_mode,
-                )
-            } else {
-                (
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    wgpu::CompositeAlphaMode::PreMultiplied,
-                    wgpu::CompositeAlphaMode::Opaque,
-                    wgpu::PresentMode::Fifo,
-                )
+                    })
             };
+
+            let transparent_alpha_mode = pick_alpha_mode(&[
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::Inherit,
+            ])?;
+
+            let opaque_alpha_mode = pick_alpha_mode(&[
+                wgpu::CompositeAlphaMode::Opaque,
+                wgpu::CompositeAlphaMode::Inherit,
+            ])?;
+
+            let present_mode = config
+                .preferred_present_mode
+                .filter(|mode| surface_caps.present_modes.contains(mode))
+                .unwrap_or(wgpu::PresentMode::Fifo);
+
+            let mut surface_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            if surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+                surface_usage |= wgpu::TextureUsages::COPY_SRC;
+            }
+
+            (
+                surface_format,
+                transparent_alpha_mode,
+                opaque_alpha_mode,
+                present_mode,
+                surface_usage,
+            )
+        } else {
+            (
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::Opaque,
+                wgpu::PresentMode::Fifo,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+        };
 
         let alpha_mode = if config.transparent {
             transparent_alpha_mode
@@ -446,7 +670,7 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: surface_usage,
             format: surface_format,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
@@ -481,6 +705,72 @@ impl WgpuRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
+        });
+
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("effect_clamp_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let dummy_channel_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shader_pass_dummy_channel"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_channel_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_channel_view =
+            dummy_channel_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let dummy_effect_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dummy_effect_uniform_buffer"),
+            size: std::mem::size_of::<EffectParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let zero_effect_params = EffectParams::zeroed();
+        queue.write_buffer(
+            &dummy_effect_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&zero_effect_params),
+        );
+
+        let effect_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effect_uniform_buffer"),
+            size: INITIAL_EFFECT_UNIFORM_CAPACITY,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
@@ -600,16 +890,25 @@ impl WgpuRenderer {
             pipelines,
             bind_group_layouts,
             atlas_sampler,
+            clamp_sampler,
+            _dummy_channel_texture: dummy_channel_texture,
+            dummy_channel_view,
+            dummy_effect_uniform_buffer,
+            effect_uniform_buffer,
+            effect_uniform_capacity: INITIAL_EFFECT_UNIFORM_CAPACITY,
+            uniform_alignment,
             globals_buffer,
             globals_bind_group,
             path_globals_bind_group,
             instance_data,
             // Defer intermediate texture creation to first draw call via ensure_intermediate_textures().
             // This avoids panics when the device/surface is in an invalid state during initialization.
-            path_intermediate_texture: None,
-            path_intermediate_view: None,
-            path_msaa_texture: None,
-            path_msaa_view: None,
+            window_scratch: ScratchTextures::default(),
+            #[cfg(not(target_os = "macos"))]
+            capture_scratch: ScratchTextures::default(),
+            shader_pass_pipelines: collections::HashMap::default(),
+            #[cfg(not(target_os = "macos"))]
+            captured_surfaces: collections::HashMap::default(),
         };
 
         Ok(Self {
@@ -764,11 +1063,144 @@ impl WgpuRenderer {
             ],
         });
 
+        let effect = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("effect_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<EffectParams>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let shader_pass_frag = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shader_pass_frag_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let shader_pass_vert = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shader_pass_vert_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(
+                        std::mem::size_of::<ShaderPassBounds>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             texture,
             surfaces,
+            effect,
+            shader_pass_frag,
+            shader_pass_vert,
         }
     }
 
@@ -1086,6 +1518,87 @@ impl WgpuRenderer {
             &shader_module,
         );
 
+        let effects_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_effects_shaders"),
+            source: wgpu::ShaderSource::Wgsl(EFFECTS_SHADERS.into()),
+        });
+
+        let effect_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("effect_pipeline_layout"),
+                bind_group_layouts: &[Some(&layouts.effect)],
+                immediate_size: 0,
+            });
+
+        let create_effect_pipeline =
+            |name: &str, vs_entry: &str, fs_entry: &str, blend: Option<wgpu::BlendState>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&effect_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &effects_shader_module,
+                        entry_point: Some(vs_entry),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &effects_shader_module,
+                        entry_point: Some(fs_entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+
+        let backdrop_blur = create_effect_pipeline(
+            "backdrop_blur",
+            "vs_backdrop_blur",
+            "fs_backdrop_blur",
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let scene_flip =
+            create_effect_pipeline("scene_flip", "vs_scene_flip", "fs_scene_copy", None);
+        let scene_blit =
+            create_effect_pipeline("scene_blit", "vs_scene_blit", "fs_scene_copy", None);
+        #[cfg(not(target_os = "macos"))]
+        let captured_surface = create_effect_pipeline(
+            "captured_surface",
+            "vs_captured_surface",
+            "fs_captured_surface",
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+
+        let shader_pass_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shader_pass_pipeline_layout"),
+                bind_group_layouts: &[
+                    Some(&layouts.shader_pass_frag),
+                    Some(&layouts.shader_pass_vert),
+                ],
+                immediate_size: 0,
+            });
+
         WgpuPipelines {
             quads,
             shadows,
@@ -1096,6 +1609,13 @@ impl WgpuRenderer {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            backdrop_blur,
+            scene_flip,
+            scene_blit,
+            #[cfg(not(target_os = "macos"))]
+            captured_surface,
+            effects_shader_module,
+            shader_pass_pipeline_layout,
         }
     }
 
@@ -1184,50 +1704,22 @@ impl WgpuRenderer {
             }
 
             // Destroy old textures before allocating new ones to avoid GPU memory spikes
-            if let Some(ref texture) = resources.path_intermediate_texture {
-                texture.destroy();
-            }
-            if let Some(ref texture) = resources.path_msaa_texture {
-                texture.destroy();
-            }
+            resources.invalidate_intermediate_textures();
 
             if let Some(surface) = &resources.surface {
                 surface.configure(&resources.device, &surface_config);
             }
-
-            // Invalidate intermediate textures - they will be lazily recreated
-            // in draw() after we confirm the surface is healthy. This avoids
-            // panics when the device/surface is in an invalid state during resize.
-            resources.invalidate_intermediate_textures();
         }
     }
 
-    fn ensure_intermediate_textures(&mut self) {
-        if self.resources().path_intermediate_texture.is_some() {
-            return;
-        }
-
+    fn ensure_scratch_textures(&mut self, set: ScratchSet, width: u32, height: u32) {
         let format = self.surface_config.format;
-        let width = self.surface_config.width;
-        let height = self.surface_config.height;
         let path_sample_count = self.rendering_params.path_sample_count;
         let resources = self.resources_mut();
-
-        let (t, v) = Self::create_path_intermediate(&resources.device, format, width, height);
-        resources.path_intermediate_texture = Some(t);
-        resources.path_intermediate_view = Some(v);
-
-        let (path_msaa_texture, path_msaa_view) = Self::create_msaa_if_needed(
-            &resources.device,
-            format,
-            width,
-            height,
-            path_sample_count,
-        )
-        .map(|(t, v)| (Some(t), Some(v)))
-        .unwrap_or((None, None));
-        resources.path_msaa_texture = path_msaa_texture;
-        resources.path_msaa_view = path_msaa_view;
+        let device = Arc::clone(&resources.device);
+        resources
+            .scratch_mut(set)
+            .ensure_size(&device, format, width, height, path_sample_count);
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
@@ -1374,12 +1866,62 @@ impl WgpuRenderer {
         };
 
         // Now that we know the surface is healthy, ensure intermediate textures exist
-        self.ensure_intermediate_textures();
+        let target_width = self.surface_config.width;
+        let target_height = self.surface_config.height;
+        self.ensure_scratch_textures(ScratchSet::Window, target_width, target_height);
 
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        self.write_frame_globals(target_width, target_height);
+
+        let needs_backdrop_copy = !scene.backdrop_blurs.is_empty();
+        let needs_scene_sample = scene.shader_passes.iter().any(|p| p.samples_scene);
+        let use_intermediate = needs_scene_sample
+            || (needs_backdrop_copy
+                && !self
+                    .surface_config
+                    .usage
+                    .contains(wgpu::TextureUsages::COPY_SRC));
+
+        let record_result = if use_intermediate {
+            let format = self.surface_config.format;
+            let (inter_tex, inter_view) = {
+                let resources = self.resources_mut();
+                let device = Arc::clone(&resources.device);
+                resources
+                    .window_scratch
+                    .ensure_intermediate_frame(&device, format)
+            };
+            self.record_frame_with_blit(
+                scene,
+                &inter_tex,
+                &inter_view,
+                &frame_view,
+                (target_width, target_height),
+            )
+        } else {
+            self.record_frame(
+                scene,
+                &frame.texture,
+                &frame_view,
+                (target_width, target_height),
+                ScratchSet::Window,
+            )
+        };
+
+        if let Err(error) = record_result {
+            log::error!("{error:#}");
+            self.resources().queue.submit(std::iter::empty());
+            return false;
+        }
+
+        frame.present();
+        true
+    }
+
+    fn write_frame_globals(&self, width: u32, height: u32) {
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
             grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
@@ -1389,10 +1931,7 @@ impl WgpuRenderer {
         };
 
         let globals = GlobalParams {
-            viewport_size: [
-                self.surface_config.width as f32,
-                self.surface_config.height as f32,
-            ],
+            viewport_size: [width as f32, height as f32],
             premultiplied_alpha: if self.surface_config.alpha_mode
                 == wgpu::CompositeAlphaMode::PreMultiplied
             {
@@ -1408,33 +1947,102 @@ impl WgpuRenderer {
             ..globals
         };
 
-        {
-            let resources = self.resources();
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                0,
-                bytemuck::bytes_of(&globals),
-            );
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                self.path_globals_offset,
-                bytemuck::bytes_of(&path_globals),
-            );
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                self.gamma_offset,
-                bytemuck::bytes_of(&gamma_params),
-            );
-        }
+        let resources = self.resources();
+        resources
+            .queue
+            .write_buffer(&resources.globals_buffer, 0, bytemuck::bytes_of(&globals));
+        resources.queue.write_buffer(
+            &resources.globals_buffer,
+            self.path_globals_offset,
+            bytemuck::bytes_of(&path_globals),
+        );
+        resources.queue.write_buffer(
+            &resources.globals_buffer,
+            self.gamma_offset,
+            bytemuck::bytes_of(&gamma_params),
+        );
+    }
 
-        if let Err(error) = self.record_frame(scene, &frame_view) {
-            log::error!("{error:#}");
-            self.resources().queue.submit(std::iter::empty());
-            return false;
+    /// Renders `scene` into an off-tree GPU texture owned by `capture` without reading pixels
+    /// back to the CPU, returning a [`gpui::CapturedSurface`] handle that a later `PaintSurface`
+    /// primitive can composite in the main window pass (live tile miniatures).
+    #[cfg(not(target_os = "macos"))]
+    pub fn render_scene_to_surface(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        capture: u64,
+    ) -> Result<gpui::CapturedSurface> {
+        if size.width.0 <= 0 || size.height.0 <= 0 {
+            anyhow::bail!("Invalid size for render_scene_to_surface: {:?}", size);
         }
+        let width = (size.width.0 as u32).min(self.max_texture_size).max(1);
+        let height = (size.height.0 as u32).min(self.max_texture_size).max(1);
 
-        frame.present();
-        true
+        self.atlas.before_frame();
+        self.ensure_scratch_textures(ScratchSet::Capture, width, height);
+
+        let format = self.surface_config.format;
+        let (target_texture, target_view) = {
+            let resources = self.resources_mut();
+            let needs_new = resources
+                .captured_surfaces
+                .get(&capture)
+                .is_none_or(|kept| kept.width != width || kept.height != height);
+            if needs_new {
+                let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("captured_surface"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                resources.captured_surfaces.insert(
+                    capture,
+                    CapturedSurfaceTexture {
+                        texture,
+                        view,
+                        width,
+                        height,
+                    },
+                );
+            }
+            let kept = &resources.captured_surfaces[&capture];
+            (kept.texture.clone(), kept.view.clone())
+        };
+
+        self.write_frame_globals(width, height);
+        self.record_frame(
+            scene,
+            &target_texture,
+            &target_view,
+            (width, height),
+            ScratchSet::Capture,
+        )?;
+
+        Ok(gpui::CapturedSurface {
+            id: capture,
+            width,
+            height,
+        })
+    }
+
+    /// Releases an off-tree GPU texture previously created by [`render_scene_to_surface`].
+    #[cfg(not(target_os = "macos"))]
+    pub fn release_surface_capture(&mut self, capture: u64) {
+        if let Some(resources) = self.resources.as_mut() {
+            resources.captured_surfaces.remove(&capture);
+        }
     }
 
     /// Renders `scene` into an offscreen GPU texture of `size` and reads back RGBA8 pixels.
@@ -1450,16 +2058,8 @@ impl WgpuRenderer {
         let width = (size.width.0.max(1) as u32).min(self.max_texture_size);
         let height = (size.height.0.max(1) as u32).min(self.max_texture_size);
 
-        if self.surface_config.width != width || self.surface_config.height != height {
-            self.surface_config.width = width;
-            self.surface_config.height = height;
-            if let Some(resources) = self.resources.as_mut() {
-                resources.invalidate_intermediate_textures();
-            }
-        }
-
         self.atlas.before_frame();
-        self.ensure_intermediate_textures();
+        self.ensure_scratch_textures(ScratchSet::Window, width, height);
 
         let format = self.surface_config.format;
         let target_texture = self
@@ -1476,52 +2076,14 @@ impl WgpuRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
-            is_bgr: self.is_bgr as u32,
-            _pad: 0,
-        };
-        let globals = GlobalParams {
-            viewport_size: [width as f32, height as f32],
-            premultiplied_alpha: if self.surface_config.alpha_mode
-                == wgpu::CompositeAlphaMode::PreMultiplied
-            {
-                1
-            } else {
-                0
-            },
-            pad: 0,
-        };
-        let path_globals = GlobalParams {
-            premultiplied_alpha: 0,
-            ..globals
-        };
-
-        {
-            let resources = self.resources();
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                0,
-                bytemuck::bytes_of(&globals),
-            );
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                self.path_globals_offset,
-                bytemuck::bytes_of(&path_globals),
-            );
-            resources.queue.write_buffer(
-                &resources.globals_buffer,
-                self.gamma_offset,
-                bytemuck::bytes_of(&gamma_params),
-            );
-        }
+        self.write_frame_globals(width, height);
 
         let mut encoder =
             self.resources()
@@ -1529,7 +2091,14 @@ impl WgpuRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("offscreen_readback_encoder"),
                 });
-        self.record_frame_into_encoder(scene, &target_view, &mut encoder)?;
+        self.record_frame_into_encoder(
+            scene,
+            &target_texture,
+            &target_view,
+            (width, height),
+            ScratchSet::Window,
+            &mut encoder,
+        )?;
 
         let unpadded_bytes_per_row = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1612,27 +2181,528 @@ impl WgpuRenderer {
             .context("Failed to construct RgbaImage from wgpu offscreen readback")
     }
 
-    fn record_frame(&mut self, scene: &Scene, frame_view: &wgpu::TextureView) -> Result<()> {
+    fn record_frame(
+        &mut self,
+        scene: &Scene,
+        frame_texture: &wgpu::Texture,
+        frame_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        scratch_set: ScratchSet,
+    ) -> Result<()> {
         let mut encoder =
             self.resources()
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
-        self.record_frame_into_encoder(scene, frame_view, &mut encoder)?;
+        self.record_frame_into_encoder(
+            scene,
+            frame_texture,
+            frame_view,
+            target_size,
+            scratch_set,
+            &mut encoder,
+        )?;
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
     }
 
+    fn record_frame_with_blit(
+        &mut self,
+        scene: &Scene,
+        inter_texture: &wgpu::Texture,
+        inter_view: &wgpu::TextureView,
+        swapchain_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+    ) -> Result<()> {
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("main_encoder_with_blit"),
+                });
+        self.record_frame_into_encoder(
+            scene,
+            inter_texture,
+            inter_view,
+            target_size,
+            ScratchSet::Window,
+            &mut encoder,
+        )?;
+        self.encode_fullscreen_effect(
+            &mut encoder,
+            swapchain_view,
+            inter_view,
+            &self.resources().pipelines.scene_blit,
+            "scene_blit_pass",
+        );
+        self.resources()
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
+    fn encode_fullscreen_effect(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        src_view: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        label: &str,
+    ) {
+        let resources = self.resources();
+        let bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &resources.bind_group_layouts.effect,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: resources.dummy_effect_uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&resources.clamp_sampler),
+                    },
+                ],
+            });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    fn write_effect_uniform(
+        &mut self,
+        offset: &mut u64,
+        data: &[u8],
+    ) -> (wgpu::Buffer, u64, NonZeroU64) {
+        let size = (data.len() as u64).max(16);
+        let resources = self.resources_mut();
+        let alignment = resources.uniform_alignment.max(1);
+        let mut aligned = (*offset).next_multiple_of(alignment);
+        if aligned + size > resources.effect_uniform_capacity {
+            let new_capacity = (resources.effect_uniform_capacity * 2)
+                .max(size.next_multiple_of(alignment))
+                .max(INITIAL_EFFECT_UNIFORM_CAPACITY);
+            resources.effect_uniform_buffer =
+                resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("effect_uniform_buffer"),
+                    size: new_capacity,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            resources.effect_uniform_capacity = new_capacity;
+            aligned = 0;
+        }
+        *offset = aligned + size;
+        if data.len() >= 16 {
+            resources
+                .queue
+                .write_buffer(&resources.effect_uniform_buffer, aligned, data);
+        } else {
+            let mut padded = [0u8; 16];
+            padded[..data.len()].copy_from_slice(data);
+            resources
+                .queue
+                .write_buffer(&resources.effect_uniform_buffer, aligned, &padded);
+        }
+        (
+            resources.effect_uniform_buffer.clone(),
+            aligned,
+            NonZeroU64::new(size).unwrap(),
+        )
+    }
+
+    fn shader_pass_pipeline(&mut self, pass: &ShaderPass) -> Option<wgpu::RenderPipeline> {
+        if let Some(cached) = self.resources().shader_pass_pipelines.get(&pass.shader_id) {
+            return cached.clone();
+        }
+
+        let format = self.surface_config.format;
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let device = Arc::clone(&self.resources().device);
+            let module_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let frag_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shader_pass_fragment"),
+                source: wgpu::ShaderSource::Wgsl(pass.msl.as_ref().into()),
+            });
+            if let Some(err) = gpui::block_on(module_scope.pop()) {
+                log::error!(
+                    "shader pass {} failed to compile WGSL: {err}",
+                    pass.shader_id
+                );
+                self.resources_mut()
+                    .shader_pass_pipelines
+                    .insert(pass.shader_id, None);
+                return None;
+            }
+
+            let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipeline = {
+                let resources = self.resources();
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("shader_pass"),
+                    layout: Some(&resources.pipelines.shader_pass_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &resources.pipelines.effects_shader_module,
+                        entry_point: Some("vs_shader_pass"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &frag_module,
+                        entry_point: Some(pass.fragment_entry.as_ref()),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            if let Some(err) = gpui::block_on(pipeline_scope.pop()) {
+                log::error!(
+                    "shader pass {} pipeline creation failed (entry `{}`): {err}",
+                    pass.shader_id,
+                    pass.fragment_entry
+                );
+                self.resources_mut()
+                    .shader_pass_pipelines
+                    .insert(pass.shader_id, None);
+                return None;
+            }
+
+            self.resources_mut()
+                .shader_pass_pipelines
+                .insert(pass.shader_id, Some(pipeline.clone()));
+            Some(pipeline)
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (pass, format);
+            None
+        }
+    }
+
+    fn draw_backdrop_blurs(
+        &mut self,
+        blurs: &[gpui::BackdropBlur],
+        backdrop_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        effect_uniform_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if blurs.is_empty() {
+            return;
+        }
+        let pipeline = self.resources().pipelines.backdrop_blur.clone();
+        pass.set_pipeline(&pipeline);
+        for blur in blurs {
+            let params = EffectParams {
+                bounds_origin: [blur.bounds.origin.x.0, blur.bounds.origin.y.0],
+                bounds_size: [blur.bounds.size.width.0, blur.bounds.size.height.0],
+                mask_origin: [
+                    blur.content_mask.bounds.origin.x.0,
+                    blur.content_mask.bounds.origin.y.0,
+                ],
+                mask_size: [
+                    blur.content_mask.bounds.size.width.0,
+                    blur.content_mask.bounds.size.height.0,
+                ],
+                corner_radii: [
+                    blur.corner_radii.top_left.0,
+                    blur.corner_radii.top_right.0,
+                    blur.corner_radii.bottom_right.0,
+                    blur.corner_radii.bottom_left.0,
+                ],
+                viewport_size: [target_size.0 as f32, target_size.1 as f32],
+                param0: blur.blur_radius.0,
+                param1: 0.0,
+            };
+            let (buffer, offset, size) =
+                self.write_effect_uniform(effect_uniform_offset, bytemuck::bytes_of(&params));
+            let resources = self.resources();
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("backdrop_blur_bind_group"),
+                    layout: &resources.bind_group_layouts.effect,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset,
+                                size: Some(size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(backdrop_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.clamp_sampler),
+                        },
+                    ],
+                });
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    fn draw_shader_passes(
+        &mut self,
+        passes: &[ShaderPass],
+        backdrop_view: Option<&wgpu::TextureView>,
+        target_size: (u32, u32),
+        effect_uniform_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if passes.is_empty() {
+            return;
+        }
+        let mut scissored = false;
+        for sp in passes {
+            let Some(pipeline) = self.shader_pass_pipeline(sp) else {
+                continue;
+            };
+
+            let mask = sp.content_mask.bounds;
+            let x0 = (mask.origin.x.0.floor().max(0.0) as u32).min(target_size.0);
+            let y0 = (mask.origin.y.0.floor().max(0.0) as u32).min(target_size.1);
+            let x1 =
+                ((mask.origin.x.0 + mask.size.width.0).ceil().max(0.0) as u32).min(target_size.0);
+            let y1 =
+                ((mask.origin.y.0 + mask.size.height.0).ceil().max(0.0) as u32).min(target_size.1);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            scissored = true;
+
+            let (frag_buf, frag_off, frag_size) =
+                self.write_effect_uniform(effect_uniform_offset, &sp.uniforms);
+            let bounds_uniform = ShaderPassBounds {
+                bounds_origin: [sp.bounds.origin.x.0, sp.bounds.origin.y.0],
+                bounds_size: [sp.bounds.size.width.0, sp.bounds.size.height.0],
+                viewport_size: [target_size.0 as f32, target_size.1 as f32],
+                pad: [0.0, 0.0],
+            };
+            let (vert_buf, vert_off, vert_size) = self
+                .write_effect_uniform(effect_uniform_offset, bytemuck::bytes_of(&bounds_uniform));
+
+            let resources = self.resources();
+            let channel0_view = if sp.samples_scene {
+                backdrop_view.unwrap_or(&resources.dummy_channel_view)
+            } else {
+                &resources.dummy_channel_view
+            };
+            let dummy_view = &resources.dummy_channel_view;
+            let sampler = &resources.clamp_sampler;
+
+            let frag_bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shader_pass_frag_bind_group"),
+                    layout: &resources.bind_group_layouts.shader_pass_frag,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &frag_buf,
+                                offset: frag_off,
+                                size: Some(frag_size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(channel0_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(dummy_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(dummy_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(dummy_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                });
+
+            let vert_bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shader_pass_vert_bind_group"),
+                    layout: &resources.bind_group_layouts.shader_pass_vert,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &vert_buf,
+                            offset: vert_off,
+                            size: Some(vert_size),
+                        }),
+                    }],
+                });
+
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &frag_bind_group, &[]);
+            pass.set_bind_group(1, &vert_bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        if scissored {
+            pass.set_scissor_rect(0, 0, target_size.0, target_size.1);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn draw_captured_surfaces(
+        &mut self,
+        surfaces: &[gpui::PaintSurface],
+        target_size: (u32, u32),
+        effect_uniform_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if surfaces.is_empty() {
+            return;
+        }
+        let pipeline = self.resources().pipelines.captured_surface.clone();
+        pass.set_pipeline(&pipeline);
+        for surface in surfaces {
+            let Some(texture_view) = self
+                .resources()
+                .captured_surfaces
+                .get(&surface.captured.id)
+                .map(|kept| kept.view.clone())
+            else {
+                continue;
+            };
+            let params = EffectParams {
+                bounds_origin: [surface.bounds.origin.x.0, surface.bounds.origin.y.0],
+                bounds_size: [surface.bounds.size.width.0, surface.bounds.size.height.0],
+                mask_origin: [
+                    surface.content_mask.bounds.origin.x.0,
+                    surface.content_mask.bounds.origin.y.0,
+                ],
+                mask_size: [
+                    surface.content_mask.bounds.size.width.0,
+                    surface.content_mask.bounds.size.height.0,
+                ],
+                corner_radii: [
+                    surface.corner_radii.top_left.0,
+                    surface.corner_radii.top_right.0,
+                    surface.corner_radii.bottom_right.0,
+                    surface.corner_radii.bottom_left.0,
+                ],
+                viewport_size: [target_size.0 as f32, target_size.1 as f32],
+                param0: surface.opacity,
+                param1: 0.0,
+            };
+            let (buffer, offset, size) =
+                self.write_effect_uniform(effect_uniform_offset, bytemuck::bytes_of(&params));
+            let resources = self.resources();
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("captured_surface_bind_group"),
+                    layout: &resources.bind_group_layouts.effect,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset,
+                                size: Some(size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&texture_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.clamp_sampler),
+                        },
+                    ],
+                });
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
     fn record_frame_into_encoder(
         &mut self,
         scene: &Scene,
+        frame_texture: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        scratch_set: ScratchSet,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
         let mut instance_offset = 0;
+        let mut effect_uniform_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
@@ -1678,11 +2748,110 @@ impl WgpuRenderer {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Backdrop blur is implemented on the Metal backend only; elsewhere the
-                    // overlay simply isn't frosted (its translucent scrim still draws).
-                    PrimitiveBatch::BackdropBlurs(_) => {}
-                    // Shader passes are macOS-only today (#53); implemented for wgpu under #56.
-                    PrimitiveBatch::ShaderPasses(_) => {}
+                    PrimitiveBatch::BackdropBlurs(range) => {
+                        let blurs = &scene.backdrop_blurs[range];
+                        if blurs.is_empty() {
+                            continue;
+                        }
+                        drop(pass);
+                        let format = self.surface_config.format;
+                        let (backdrop_texture, backdrop_view) = {
+                            let resources = self.resources_mut();
+                            let device = Arc::clone(&resources.device);
+                            resources
+                                .scratch_mut(scratch_set)
+                                .ensure_backdrop(&device, format)
+                        };
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: frame_texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &backdrop_texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: target_size.0,
+                                height: target_size.1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("main_pass_after_backdrop_blur"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: frame_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+                        self.draw_backdrop_blurs(
+                            blurs,
+                            &backdrop_view,
+                            target_size,
+                            &mut effect_uniform_offset,
+                            &mut pass,
+                        );
+                    }
+                    PrimitiveBatch::ShaderPasses(range) => {
+                        let passes = &scene.shader_passes[range];
+                        if passes.is_empty() {
+                            continue;
+                        }
+                        let backdrop_view = if passes.iter().any(|p| p.samples_scene) {
+                            drop(pass);
+                            let format = self.surface_config.format;
+                            let (_backdrop_texture, backdrop_view) = {
+                                let resources = self.resources_mut();
+                                let device = Arc::clone(&resources.device);
+                                resources
+                                    .scratch_mut(scratch_set)
+                                    .ensure_backdrop(&device, format)
+                            };
+                            let flip_pipeline = self.resources().pipelines.scene_flip.clone();
+                            self.encode_fullscreen_effect(
+                                encoder,
+                                &backdrop_view,
+                                frame_view,
+                                &flip_pipeline,
+                                "scene_flip_pass",
+                            );
+                            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("main_pass_after_shader_capture"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: frame_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                ..Default::default()
+                            });
+                            Some(backdrop_view)
+                        } else {
+                            None
+                        };
+                        self.draw_shader_passes(
+                            passes,
+                            backdrop_view.as_ref(),
+                            target_size,
+                            &mut effect_uniform_offset,
+                            &mut pass,
+                        );
+                    }
                     PrimitiveBatch::Paths(range) => {
                         let paths = &scene.paths[range];
                         if paths.is_empty() {
@@ -1690,8 +2859,12 @@ impl WgpuRenderer {
                         }
 
                         drop(pass);
-                        let rasterized =
-                            self.draw_paths_to_intermediate(encoder, paths, &mut instance_offset)?;
+                        let rasterized = self.draw_paths_to_intermediate(
+                            encoder,
+                            paths,
+                            scratch_set,
+                            &mut instance_offset,
+                        )?;
 
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_pass_continued"),
@@ -1711,6 +2884,7 @@ impl WgpuRenderer {
                         if rasterized {
                             self.draw_paths_from_intermediate(
                                 paths,
+                                scratch_set,
                                 &mut instance_offset,
                                 &mut pass,
                             )?;
@@ -1750,9 +2924,22 @@ impl WgpuRenderer {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let surfaces = &scene.surfaces[range];
+                            self.draw_captured_surfaces(
+                                surfaces,
+                                target_size,
+                                &mut effect_uniform_offset,
+                                &mut pass,
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = range;
+                        }
+                    }
                 }
             }
         }
@@ -1879,6 +3066,7 @@ impl WgpuRenderer {
     fn draw_paths_from_intermediate(
         &mut self,
         paths: &[Path<ScaledPixels>],
+        scratch_set: ScratchSet,
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<()> {
@@ -1899,7 +3087,12 @@ impl WgpuRenderer {
             vec![PathSprite { bounds }]
         };
 
-        let Some(path_intermediate_view) = self.resources().path_intermediate_view.clone() else {
+        let Some(path_intermediate_view) = self
+            .resources()
+            .scratch(scratch_set)
+            .path_intermediate_view
+            .clone()
+        else {
             return Ok(());
         };
         let instances =
@@ -1924,6 +3117,7 @@ impl WgpuRenderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         paths: &[Path<ScaledPixels>],
+        scratch_set: ScratchSet,
         instance_offset: &mut u64,
     ) -> Result<bool> {
         let mut vertices = Vec::new();
@@ -1948,11 +3142,12 @@ impl WgpuRenderer {
         )?;
 
         let resources = self.resources();
-        let Some(path_intermediate_view) = resources.path_intermediate_view.as_ref() else {
+        let scratch = resources.scratch(scratch_set);
+        let Some(path_intermediate_view) = scratch.path_intermediate_view.as_ref() else {
             return Ok(false);
         };
 
-        let (target_view, resolve_target) = if let Some(ref msaa_view) = resources.path_msaa_view {
+        let (target_view, resolve_target) = if let Some(ref msaa_view) = scratch.path_msaa_view {
             (msaa_view, Some(path_intermediate_view))
         } else {
             (path_intermediate_view, None)
@@ -2491,6 +3686,17 @@ mod tests {
             SUBPIXEL_SHADERS,
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
         );
+    }
+
+    #[test]
+    fn effects_shader_is_valid_wgsl() {
+        validate_wgsl(EFFECTS_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn effect_uniform_sizes_match_wgsl_layout() {
+        assert_eq!(std::mem::size_of::<EffectParams>(), 64);
+        assert_eq!(std::mem::size_of::<ShaderPassBounds>(), 32);
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
